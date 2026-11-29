@@ -32,6 +32,7 @@ def g(cwd, *args) -> str:
 
 
 def commit(cwd, name, text="x\n", msg=None) -> str:
+    Path(cwd, name).parent.mkdir(parents=True, exist_ok=True)
     Path(cwd, name).write_text(text)
     g(cwd, "add", "-A")
     g(cwd, "commit", "-qm", msg or f"add {name}")
@@ -57,9 +58,10 @@ class FakeGW(L.Gateway):
         for r in records or []:
             self.add(**r)
 
-    def add(self, kind, change=CHANGE, payload=None, status="accepted", ts=None):
+    def add(self, kind, change=CHANGE, payload=None, status="accepted", ts=None, files=None):
         seq = len(self.log) + 1
         self.log.append({"seq": seq, "kind": kind, "change": change, "status": status, "payload": payload or {},
+                         "files": list(files or []),
                          "ts": ts or time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())})
         return seq
 
@@ -291,6 +293,109 @@ class Sweep(TmpCase):
         self.assertEqual(gw.posts, [])
 
 
+OTHER = "hermes-default/t_bbbbbbbb"
+
+
+class SomeoneElsesCommit(TmpCase):
+    """hermes-ios 2026-11-29 (seq 4085-4090): t_a125bf68's land_card.sh merged into the shared main
+    checkout while two other cards' sessions (whose edits were still uncommitted in their own
+    worktrees) had a command running. Both saw that checkout's HEAD move to the new merge commit
+    and checkpointed it with x_work: true; land.py then landed both cards at that sha, though
+    none of their files were in it."""
+
+    def setUp(self):
+        super().setUp()
+        self.r = new_repo(self.tmp)
+        g(self.r, "checkout", "-qb", "other")
+        self.o = commit(self.r, "ios/Other.swift", "other\n")
+        g(self.r, "checkout", "-q", "master")
+        g(self.r, "merge", "-q", "--no-ff", "other", "-m", "Merge other [t_bbbbbbbb]")
+        self.tip = g(self.r, "rev-parse", "master")
+
+    def gw(self):
+        gw = FakeGW()
+        gw.add("edit", OTHER, files=["ios/Other.swift"])
+        gw.add("checkpoint", OTHER, {"sha": self.o, "x_work": True})
+        gw.add("edit", CHANGE, files=["ios/Mine.swift"])  # uncommitted in its own worktree
+        return gw
+
+    def test_checkpoint_at_trunk_tip_then_the_other_change_lands_there(self):
+        # the card's sequence: edit -> checkpoint at the trunk tip with x_work -> another change
+        # lands at that sha -> no land for the first change
+        gw = self.gw()
+        gw.add("checkpoint", CHANGE, {"sha": self.tip, "x_work": True})
+        gw.add("land", OTHER, {"sha": self.tip, "op_id": L.op_id(REPO, OTHER, self.tip)})
+        out = {r["change"]: r for r in L.sweep(gw, REPO, self.r, state={})}
+        self.assertEqual(gw.posts, [])
+        self.assertEqual(out[CHANGE]["result"], "skip")
+        self.assertIn("touches none of the change's 1 edited file(s)", out[CHANGE]["reason"])
+        # the session's own hint for that sha (adapters before this fix sent one) changes nothing
+        out = {r["change"]: r for r in L.sweep(gw, REPO, self.r, hints={CHANGE: [self.tip]}, state={})}
+        self.assertEqual((gw.posts, out[CHANGE]["result"]), ([], "skip"))
+
+    def test_checkpoint_recorded_after_the_other_change_landed(self):
+        # the live order: land #4085 at the merge, then the bogus checkpoint #4086 at the same sha
+        gw = self.gw()
+        land = [r for r in L.sweep(gw, REPO, self.r, state={}) if r["result"] == "landed"]
+        self.assertEqual([(r["change"], r["sha"]) for r in land], [(OTHER, self.tip)])
+        gw.add("checkpoint", CHANGE, {"sha": self.tip, "x_work": True})
+        out = {r["change"]: r for r in L.sweep(gw, REPO, self.r, state={})}
+        self.assertEqual(len(gw.posts), 1)
+        self.assertIn("was already on trunk", out[CHANGE]["reason"])
+
+    def test_cached_state_from_before_the_fix_is_refolded(self):
+        gw = self.gw()
+        gw.add("checkpoint", CHANGE, {"sha": self.tip, "x_work": True})
+        gw.add("land", OTHER, {"sha": self.tip, "op_id": L.op_id(REPO, OTHER, self.tip)})
+        old = {"url": gw.base, "cursor": len(gw.log), "floor_ts": 123.0, "changes": {}}
+        L.summarize(gw.log, old["changes"])
+        for s in old["changes"].values():  # a v1 cache: no file lists, no repo-wide lands
+            s.pop("files")
+        L.sweep(gw, REPO, self.r, state=old)
+        self.assertEqual(gw.posts, [])
+        self.assertEqual((old["v"], old["floor_ts"]), (L.STATE_VERSION, 123.0))
+        self.assertEqual(old["changes"][CHANGE]["files"], {"ios/Mine.swift": 3})
+
+    def test_its_real_commit_still_lands_and_a_bogus_newer_one_is_passed_over(self):
+        gw = self.gw()
+        g(self.r, "checkout", "-qb", "mine", "master~1")
+        mine = commit(self.r, "ios/Mine.swift", "mine\n")
+        gw.add("checkpoint", CHANGE, {"sha": mine, "x_work": True})
+        gw.add("checkpoint", CHANGE, {"sha": self.tip, "x_work": True})  # someone else's, newer
+        g(self.r, "checkout", "-q", "master")
+        g(self.r, "merge", "-q", "--no-ff", "mine", "-m", "Merge mine")
+        m = g(self.r, "rev-parse", "master")
+        out = {r["change"]: r for r in L.sweep(gw, REPO, self.r, state={})}
+        self.assertEqual((out[CHANGE]["result"], out[CHANGE]["sha"]), ("landed", m))
+        self.assertEqual(out[OTHER]["sha"], self.tip)
+
+    def test_a_shared_commit_lands_both_changes(self):
+        # two sessions in one worktree, one commit holding both changes' files, fast-forwarded
+        g(self.r, "checkout", "-qb", "pair")
+        both = self.tmp / REPO / "ios"
+        (both / "Mine.swift").write_text("mine\n")
+        (both / "Other.swift").write_text("both\n")
+        g(self.r, "add", "-A")
+        g(self.r, "commit", "-qm", "pair work")
+        pair = g(self.r, "rev-parse", "HEAD")
+        g(self.r, "checkout", "-q", "master")
+        g(self.r, "merge", "-q", "--ff-only", "pair")
+        gw = FakeGW()
+        gw.add("land", "hermes-default/t_cccccccc", {"sha": self.tip})  # an earlier land on trunk
+        gw.add("edit", CHANGE, files=["ios/Mine.swift"])
+        gw.add("edit", OTHER, files=["ios/Other.swift"])
+        gw.add("checkpoint", CHANGE, {"sha": pair, "x_work": True})
+        gw.add("checkpoint", OTHER, {"sha": pair, "x_work": True})
+        out = {r["change"]: r for r in L.sweep(gw, REPO, self.r, state={})}
+        self.assertEqual([out[c]["result"] for c in (CHANGE, OTHER)], ["landed", "landed"])
+        self.assertEqual({p["payload"]["sha"] for p in gw.posts}, {pair})
+
+    def test_paths_match_across_a_root_prefix(self):
+        self.assertTrue(L.paths_overlap(["ios/A.swift"], ["app/ios/A.swift"]))
+        self.assertTrue(L.paths_overlap(["app/ios/A.swift"], ["ios/A.swift"]))
+        self.assertFalse(L.paths_overlap(["ios/A.swift"], ["ios/AA.swift", "A.swift/x"]))
+
+
 class RunAutoFailOpen(TmpCase):
     def setUp(self):
         super().setUp()
@@ -420,6 +525,28 @@ class AdapterWatch(TmpCase):
         self.assertIn(f"hermes-default/t_aaaaaaaa={s}", args)
         self.assertTrue(args[args.index("--git-dir") + 1].endswith(REPO))
         self.assertNotIn("sys", args, "the plugin never handles the land token")
+
+    def test_another_process_merging_in_a_watched_checkout_is_not_this_sessions_work(self):
+        # hermes-ios 2026-11-29: a card's land_card.sh merged into the shared main checkout while
+        # this session (its own edits still uncommitted) had a command running there
+        g(self.r, "checkout", "-qb", "other")
+        commit(self.r, "other.txt")
+        g(self.r, "checkout", "-q", "master")
+        self.adapter()
+        self.edit("a.txt", "work\n", "e1")  # uncommitted
+        self.shell(f"cd {self.r} && sleep 1", "t1",
+                   lambda: g(self.r, "merge", "-q", "--no-ff", "other", "-m", "Merge other [t_bbbbbbbb]"))
+        tip = g(self.r, "rev-parse", "master")
+        self.assertEqual([c["payload"] for c in self.checkpoints()], [{"sha": tip, "x_work": False}])
+        self.assertEqual(self.adapter().work_shas, [])
+        self.assertTrue(self.spawned, "trunk moved: the land check still runs")
+        self.assertFalse(any(a.startswith("hermes-default/t_aaaaaaaa=") for a in self.spawned[-1]))
+        self.assertIn("touching none of this change's edited files", (self.tmp / "default.log").read_text())
+        # ...and this session's own commit of its file in the same checkout still is
+        self.shell(f"cd {self.r} && git commit -am work", "t2",
+                   lambda: (g(self.r, "add", "-A"), g(self.r, "commit", "-qm", "work")))
+        own = g(self.r, "rev-parse", "HEAD")
+        self.assertEqual(self.checkpoints()[-1]["payload"], {"sha": own, "x_work": True})
 
     def test_trunk_moved_by_another_process_triggers_a_check(self):
         self.adapter()

@@ -252,6 +252,21 @@ WCP v0.1 is specified in `docs/protocol/wcp-v0.md` (normative; implemented by `p
   Failures (gateway down) leave `~/.cache/weft-hermes/land-pending/<repo>.json` (with the
   session's commit shas) and are retried on the next trigger. Changes with no commit after
   their last edit (an ad-hoc session that ended without merging) are never landed.
+- Auto-land ownership fix (t_4819223d): a checkpoint is a session's view of a HEAD move, and a
+  session watches every worktree it ever named (sibling cards' worktrees, the shared main
+  checkout). A merge another card made there during the session's command passed every x_work
+  test (new, made during the call, off the old trunk), so land.py landed the watching card at it
+  (hermes-ios #4088/#4090 at 6a0debe; 29 such lands in 14 days across four repos, each checked
+  against the `[t_…]` tags of the commits it landed). Two guards, one per side: the adapter sets
+  `x_work` only when the commits a HEAD move brings touch a file the session's change edited; and
+  land.py passes over a candidate that was already on trunk when its checkpoint was recorded
+  (ancestor of the newest land logged before it) or whose work touches none of the change's
+  logged files, then tries the change's next older work commit. The land side uses every file
+  the change ever edited, not only those after its last land, because that land can itself be a
+  wrong one. WCP has no un-land; a wrongly landed change reopens with its next edit. Open: a
+  session also captures sibling worktrees' file changes as its own edits when no live capture
+  window of the owner covers them (t_a125bf68 #4050 recorded t_0e593df8's UI test), which can
+  still make the files check pass for a foreign commit (#4043).
 - Adapter fix found by the live landing check: a rebase checkpoint's verdict repeats the still
   unacked `trunk` item, which re-set the adapter's rebase floor right after the commit cleared
   it, so a rebased agent's next edit of a landed symbol was blocked with `stale_overwrite`. The
