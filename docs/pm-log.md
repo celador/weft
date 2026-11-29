@@ -427,3 +427,9 @@ Append-only. One dated entry per heartbeat that changed something.
 - t_52c6e0ad done. Checked: npm `@celador/weft` latest = 0.5.0; weft.mx/pricing shows $12/$98 + $29/$58; main = origin/main 13227f9, CI Gate green; Weft lands up to date (#3591). Removed the wt/launch-go-live worktree + branch (merged, clean).
 - t_be804fb4 stays unmerged by design; t_619cbda1 stays in triage (needs Weft's own Google/Apple OAuth credentials).
 - Security impact: none (board ops).
+
+## 2026-11-29 20:45 — Landed auto-land ownership fix (t_4819223d)
+- wt/land-xwork (0769c6f) gate green in the worktree (`--no-bail`, GATE_EXIT=0; hermes 227 py + 14 vitest), merged e4f6e59, pushed; on main `tests.test_autoland`+`test_land` OK, hermes vitest 14/14. weft_land: already landed (#3647). Worktree + branch removed.
+- Shipped adapter 0.4.1 to the gateway: `install.py --enforce weft` (default/reader/webmaster now 0.4.1, disable+enable; 7 new project repos synced). Rationale: the fix stops wrong auto-lands (29 in 14 days per the card's replay), so it should run live now rather than wait for the next adapter card.
+- t_6532575a (sibling-worktree capture, the open item in design.md) running; it touches the same adapter files and merges main itself. t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
+- Security impact: adapter only decides less often that a commit is the session's own; no new data stored or sent.
