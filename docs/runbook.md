@@ -206,7 +206,10 @@ rejected alternatives: docs/design.md "Auto-land".
 - What the plugin records: around every `terminal` / `execute_code` call it compares the HEAD of
   each worktree the session works in (also when the command `cd`s there from a scratch dir) and
   the trunk tips. A moved HEAD → `checkpoint {sha, x_work}` (`x_work: true` = the session's own new
-  commit). A moved trunk, `kanban_complete` / `kanban_request_review`, a trunk that moved since the
+  commit: made during the call, not on trunk before it, not a pull, and, since adapter 0.4.1, the
+  commits it brings touch a file the session's change edited; a merge another card made in a
+  checkout this session also watches is `x_work: false`). A moved trunk, `kanban_complete` /
+  `kanban_request_review`, a trunk that moved since the
   last check, or a pending retry → spawns `<plugin dir>/land.py --auto --repo R --git-dir D
   [--hint change=sha]` detached (never blocks a tool, a commit or a card).
 - What `land.py` lands: each change with edits after its last land whose newest work commit made
@@ -218,6 +221,14 @@ rejected alternatives: docs/design.md "Auto-land".
   `origin/HEAD`, else `main`, else `master`; tips `refs/heads/<t>` + `refs/remotes/origin/<t>`.
 - Never landed: a change with no commit after its last edit (session ended without committing or
   merging, e.g. smoke changes) or whose newest commit is not on trunk.
+- Not the change's work (t_4819223d): a candidate commit is passed over (the next older one is
+  tried) when it was already on trunk when its checkpoint was recorded (ancestor of, or equal to,
+  the newest land logged before it), or when what it brings to trunk touches none of the files the
+  change edited. Before this, sessions that watched the shared main checkout checkpointed other
+  cards' merges as their own and were landed at them (hermes-ios #4088/#4090 at 6a0debe, 29 such
+  lands in hermes-ios, otto-cloud, celador and storygrove-app over 14 days; the replay is in the
+  card). The log has no un-land: a change landed this way reopens with its next edit and lands for
+  real at its next merge. Log line: `result=skip reason=no commit of its own after its last edit: …`.
 - Backlog: `--auto` only looks at changes with work after its first run in the repo minus 6 h
   (`floor_ts` in the state file; `auto_land_since` in the config overrides) plus the calling
   session's own commits. Older unlanded changes: review, then backfill:

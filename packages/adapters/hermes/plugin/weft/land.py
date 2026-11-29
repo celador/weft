@@ -15,7 +15,14 @@ trunk before it, not a ``git pull``). A change is landed when
   * it recorded a work commit AFTER its last edit/claim (so the commit can hold all of its work;
     a change with edits after its last commit, or with no commit at all, is never landed), and
   * that newest work commit is on trunk: an ancestor of the trunk tip (merge commit or
-    fast-forward), or patch-equivalent to trunk commits (rebase-and-merge).
+    fast-forward), or patch-equivalent to trunk commits (rebase-and-merge), and
+  * that commit holds the change's work (``holds_work``): it was not already on trunk when its
+    checkpoint was recorded (an ancestor of, or equal to, the newest land logged before it), and
+    the work it brings to trunk touches at least one file the change edited.
+    A checkpoint is only the session's view of a HEAD move; another process can move a worktree
+    the session watches (a merge in the shared main checkout during the session's command), and
+    such a commit is someone else's work even when it is new, is on trunk and has x_work: true.
+    A rejected candidate falls back to the change's next older work commit.
 
 The land's ``sha`` is the landing commit: the first commit on trunk's first-parent chain that
 contains the work (the merge commit, or the commit itself for a fast-forward). That is
@@ -63,6 +70,9 @@ LEGACY_WINDOW_S = 600  # a checkpoint without x_work counts if its commit is thi
 # cards are covered, the older backlog is left to the reviewed `weft_land.py --all-repos` backfill.
 AUTO_LOOKBACK_S = 6 * 3600
 MAX_CANDIDATES = 30
+MAX_FILES = 400        # per change: edited files kept in the summary (newest)
+MAX_LANDS = 200        # per repo: (seq, sha) of the newest lands kept in the sweep state
+STATE_VERSION = 2      # 2: summaries carry edited files, the state carries repo-wide lands
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 
 
@@ -339,14 +349,90 @@ def find_landing(git_dir: Any, sha: str, tips: Dict[str, str]) -> Optional[Tuple
     return None
 
 
+def _full(git_dir: Any, rev: str) -> Optional[str]:
+    return (git(git_dir, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}") or "").strip() or None
+
+
+def files_touched(git_dir: Any, base: str, sha: str) -> Optional[List[str]]:
+    """Paths (relative to the checkout root) that differ between ``base`` and ``sha``; None when
+    git cannot tell (unknown commit)."""
+    out = git(git_dir, "diff", "--name-only", "--no-renames", base, sha, "--", timeout=20.0)
+    return None if out is None else [l for l in out.splitlines() if l]
+
+
+def paths_overlap(touched: Iterable[str], files: Iterable[str]) -> bool:
+    """Whether any git path names one of the change's Weft paths. Weft paths are repo paths
+    (a root's prefix + the path in its checkout), git paths are relative to the checkout root, so
+    a path also matches when one ends with ``/`` + the other."""
+    wanted = [f.strip("/") for f in files if f]
+    for t in touched:
+        t = t.strip("/")
+        for f in wanted:
+            if t == f or t.endswith("/" + f) or f.endswith("/" + t):
+                return True
+    return False
+
+
+def land_before(lands: List[List[Any]], seq: Optional[int]) -> Optional[str]:
+    """The sha of the newest land in the repo logged before ``seq`` (any change; None = before
+    the end of the log)."""
+    best: Optional[List[Any]] = None
+    for rec in lands:
+        if (seq is None or int(rec[0]) < seq) and (best is None or int(rec[0]) > int(best[0])):
+            best = rec
+    return str(best[1]) if best else None
+
+
+def holds_work(git_dir: Any, sha: str, seq: Optional[int], files: List[str], lands: List[List[Any]],
+               landing: Optional[str]) -> Tuple[bool, str]:
+    """Whether the work commit ``sha`` (checkpoint ``seq``; None for a session hint) can hold the
+    change's edits to ``files`` (every file it edited).
+
+    1. Not already on trunk when the checkpoint was recorded: an ancestor of (or equal to) the
+       newest land logged before it was trunk work before that, so it predates the checkpoint and
+       cannot be this session's new commit (a HEAD move adopted from someone else's merge).
+    2. The work it brings touches at least one of ``files``. ``landing`` is its landing commit:
+       a merge (``landing != sha``) brings ``merge-base(sha, landing^1)..sha``; a commit on
+       trunk's first-parent chain brings what lies after the newest land before its checkpoint,
+       else its own diff against its first parent. A change with no recorded files skips this.
+    """
+    full = _full(git_dir, sha)
+    if not full:
+        return False, f"commit {sha[:10]} is unknown here"
+    prior = land_before(lands, seq)
+    prior_full = _full(git_dir, prior) if prior else None
+    if prior_full and is_ancestor(git_dir, full, prior_full):
+        return False, f"commit {sha[:10]} was already on trunk (land at {prior_full[:10]}) when it was recorded"
+    if not files or not landing:
+        return True, ""
+    base: Optional[str] = None
+    if landing != full:
+        first = _full(git_dir, f"{landing}^1")
+        base = (git(git_dir, "merge-base", full, first) or "").strip() if first else None
+    elif prior_full:
+        base = (git(git_dir, "merge-base", full, prior_full) or "").strip() or None
+    if not base:
+        base = _full(git_dir, f"{full}^1")
+    if not base:
+        return True, ""  # a root commit: nothing to compare against
+    touched = files_touched(git_dir, base, full)
+    if touched is None or paths_overlap(touched, files):
+        return True, ""
+    return False, (f"commit {sha[:10]} touches none of the change's {len(files)} edited file(s) "
+                   f"({len(touched)} file(s) since {base[:10]}): someone else's work")
+
+
 # ---------------------------------------------------------------------------- change summaries
 
 def new_summary() -> dict:
-    return {"first_ts": 0.0, "last_work_ts": 0.0, "last_work": 0, "last_land": 0, "land_ops": [], "cands": []}
+    return {"first_ts": 0.0, "last_work_ts": 0.0, "last_work": 0, "last_land": 0, "land_ops": [], "cands": [],
+            "files": {}}
 
 
-def summarize(events: Iterable[dict], changes: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
-    """Fold accepted edit/claim/land/checkpoint records into per-change summaries (no content)."""
+def summarize(events: Iterable[dict], changes: Optional[Dict[str, dict]] = None,
+              lands: Optional[List[List[Any]]] = None) -> Dict[str, dict]:
+    """Fold accepted edit/claim/land/checkpoint records into per-change summaries (no content:
+    paths and shas only). ``lands`` (when given) collects ``[seq, sha]`` of every land, any change."""
     changes = changes if changes is not None else {}
     for e in events:
         ch = e.get("change")
@@ -359,10 +445,22 @@ def summarize(events: Iterable[dict], changes: Optional[Dict[str, dict]] = None)
             s["last_work"] = max(s["last_work"], seq)
             s["last_work_ts"] = max(s["last_work_ts"], ts)
             s["first_ts"] = ts if not s["first_ts"] else min(s["first_ts"], ts)
+            if kind == "edit":
+                files = s.setdefault("files", {})
+                for f in e.get("files") or []:
+                    if isinstance(f, str) and f:
+                        files.pop(f, None)
+                        files[f] = seq
+                while len(files) > MAX_FILES:
+                    files.pop(next(iter(files)))
         elif kind == "land":
             s["last_land"] = max(s["last_land"], seq)
             if p.get("op_id") and p["op_id"] not in s["land_ops"]:
                 s["land_ops"].append(p["op_id"])
+            if (lands is not None and isinstance(p.get("sha"), str) and SHA_RE.match(p["sha"])
+                    and not any(int(x[0]) == seq for x in lands)):
+                lands.append([seq, p["sha"]])
+                del lands[:-MAX_LANDS]
         elif kind == "checkpoint" and isinstance(p.get("sha"), str) and SHA_RE.match(p["sha"]):
             work = p.get("x_work")
             s["cands"].append([seq, p["sha"], ts, work if isinstance(work, bool) else None])
@@ -370,18 +468,30 @@ def summarize(events: Iterable[dict], changes: Optional[Dict[str, dict]] = None)
     return changes
 
 
-def newest_work_commit(git_dir: Any, s: dict, hints: List[str]) -> Optional[str]:
-    """The change's newest own commit made after its last edit/claim, i.e. one that can contain
+def edited_files(s: dict) -> List[str]:
+    """Files the change edited (repo paths), all of them: not only those after its last land,
+    because that land may itself be one of the wrong lands this check exists to stop, and the
+    edits after it then name too few of the change's files."""
+    return list(s.get("files") or {})
+
+
+def work_candidates(git_dir: Any, s: dict, hints: List[str]) -> List[Tuple[str, Optional[int]]]:
+    """The change's own commits made after its last edit/claim, newest first, as (sha, checkpoint
+    seq) (seq None for a session hint the gateway has no checkpoint for): commits that can contain
     all of its work (hints = the session's local commits, newest last). Edits made after the
-    change's last commit are not known to be committed, so such a change is not landed."""
+    change's last commit are not known to be committed, so such a change has no candidate."""
+    out: List[Tuple[str, Optional[int]]] = []
+    seen = set()
+    by_sha = {sha: seq for seq, sha, _ts, _w in s["cands"]}
     for sha in reversed(hints):
-        if git(git_dir, "rev-parse", "-q", "--verify", f"{sha}^{{commit}}") is None:
+        if sha in seen or git(git_dir, "rev-parse", "-q", "--verify", f"{sha}^{{commit}}") is None:
             continue
         ct = commit_time(git_dir, sha)
         if ct is not None and ct >= s["last_work_ts"] - 5:
-            return sha
+            seen.add(sha)
+            out.append((sha, by_sha.get(sha)))
     for seq, sha, ts, work in reversed(s["cands"]):
-        if seq <= s["last_work"] or work is False:
+        if seq <= s["last_work"] or work is False or sha in seen:
             continue
         if work is None:  # checkpoint from an adapter before 0.3: count only fresh commits
             ct = commit_time(git_dir, sha)
@@ -389,30 +499,54 @@ def newest_work_commit(git_dir: Any, s: dict, hints: List[str]) -> Optional[str]
                 continue
         elif git(git_dir, "rev-parse", "-q", "--verify", f"{sha}^{{commit}}") is None:
             continue
-        return sha
-    return None
+        seen.add(sha)
+        out.append((sha, seq))
+    return out
+
+
+def newest_work_commit(git_dir: Any, s: dict, hints: List[str]) -> Optional[str]:
+    """The newest of ``work_candidates`` (no trunk or ownership check)."""
+    cands = work_candidates(git_dir, s, hints)
+    return cands[0][0] if cands else None
 
 
 def decide(repo: str, change: str, s: dict, git_dir: Any, tips: Dict[str, str],
-           hints: Optional[List[str]] = None) -> Tuple[str, str, Optional[str], Optional[str]]:
-    """(land|skip, reason, landing sha, trunk ref) for one change."""
+           hints: Optional[List[str]] = None,
+           lands: Optional[List[List[Any]]] = None) -> Tuple[str, str, Optional[str], Optional[str]]:
+    """(land|skip, reason, landing sha, trunk ref) for one change.
+
+    Candidates are tried newest first. One that is not on trunk ends the search (the newest work
+    is not merged yet: landing an older commit would land part of it). One that does not hold the
+    change's work (``holds_work``: someone else's commit seen as a HEAD move) is passed over."""
     if not s["last_work"]:
         return "skip", "no edits or claims", None, None
     if s["last_land"] > s["last_work"]:
         return "skip", f"already landed (#{s['last_land']})", None, None
     if not tips:
         return "skip", "no trunk branch found", None, None
-    sha = newest_work_commit(git_dir, s, hints or [])
-    if not sha:
+    cands = work_candidates(git_dir, s, hints or [])
+    if not cands:
         return "skip", "no commit recorded after its last edit", None, None
-    hit = find_landing(git_dir, sha, tips)
-    if not hit:
-        return "skip", f"latest commit {sha[:10]} is not on trunk", None, None
-    landing, ref = hit
-    if op_id(repo, change, landing) in s["land_ops"]:
-        return "skip", f"already landed at {landing[:10]}", None, None
-    branch_ref = "refs/heads/" + ref.split("/", 3)[3] if ref.startswith("refs/remotes/") else ref
-    return "land", f"commit {sha[:10]} on trunk via {landing[:10]}", landing, branch_ref
+    files = edited_files(s)
+    passed: List[str] = []
+    for sha, seq in cands:
+        ok, why = holds_work(git_dir, sha, seq, files, lands or [], None)
+        if not ok:
+            passed.append(why)
+            continue
+        hit = find_landing(git_dir, sha, tips)
+        if not hit:
+            return "skip", f"latest commit {sha[:10]} is not on trunk", None, None
+        landing, ref = hit
+        ok, why = holds_work(git_dir, sha, seq, files, lands or [], landing)
+        if not ok:
+            passed.append(why)
+            continue
+        if op_id(repo, change, landing) in s["land_ops"]:
+            return "skip", f"already landed at {landing[:10]}", None, None
+        branch_ref = "refs/heads/" + ref.split("/", 3)[3] if ref.startswith("refs/remotes/") else ref
+        return "land", f"commit {sha[:10]} on trunk via {landing[:10]}", landing, branch_ref
+    return "skip", "no commit of its own after its last edit: " + "; ".join(passed[:3]), None, None
 
 
 # ---------------------------------------------------------------------------- state, lock, log
@@ -507,12 +641,17 @@ def sweep(gw: Gateway, repo: str, git_dir: Any, *, trunk: Optional[str] = None,
     branch = detect_trunk(git_dir, trunk)
     tips = trunk_tips(git_dir, branch)
     st = state if state is not None else {}
-    if st.get("url") != gw.base:
+    if st.get("url") != gw.base or st.get("v") != STATE_VERSION:
+        # another gateway, or a cache from before this state version: fold the log again
+        floor = st.get("floor_ts")
         st.clear()
-        st["url"] = gw.base
+        st.update({"url": gw.base, "v": STATE_VERSION})
+        if floor is not None:
+            st["floor_ts"] = floor
     changes = st.setdefault("changes", {})
+    lands = st.setdefault("lands", [])
     events, head = gw.events(start=int(st.get("cursor", 0)), kind=SUMMARY_KINDS)
-    summarize(events, changes)
+    summarize(events, changes, lands)
     st["cursor"] = head
     results: List[dict] = []
     for change in sorted(set(changes) | set(hints)):
@@ -524,7 +663,7 @@ def sweep(gw: Gateway, repo: str, git_dir: Any, *, trunk: Optional[str] = None,
             continue
         if not s["last_work"] or (s["last_land"] > s["last_work"] and change not in hints):
             continue  # nothing open: not worth a line in every report
-        decision, reason, sha, ref = decide(repo, change, s, git_dir, tips, hints.get(change))
+        decision, reason, sha, ref = decide(repo, change, s, git_dir, tips, hints.get(change), lands)
         r: Dict[str, Any] = {"repo": repo, "change": change, "result": decision, "reason": reason}
         if sha:
             r["sha"] = sha
@@ -537,6 +676,9 @@ def sweep(gw: Gateway, repo: str, git_dir: Any, *, trunk: Optional[str] = None,
                 r["seq"] = rec.get("seq")
                 s["last_land"] = max(s["last_land"], int(rec.get("seq") or 0))
                 s["land_ops"].append(op_id(repo, change, sha))  # type: ignore[arg-type]
+                if rec.get("seq"):
+                    lands.append([int(rec["seq"]), sha])
+                    del lands[:-MAX_LANDS]
         results.append(r)
     st["swept_tips"] = tips
     st["trunk"] = branch

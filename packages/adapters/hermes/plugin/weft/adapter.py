@@ -60,14 +60,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # package import inside Hermes; flat import in tests
     from .wcp import WcpClient, WcpError
-    from .land import commit_time, detect_trunk, is_ancestor, pending_path, state_path, trunk_tips
+    from .land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap, pending_path,
+                       state_path, trunk_tips)
     from . import pyanalyze, standalone, status
 except ImportError:  # pragma: no cover
     from wcp import WcpClient, WcpError  # type: ignore
-    from land import commit_time, detect_trunk, is_ancestor, pending_path, state_path, trunk_tips  # type: ignore
+    from land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap,  # type: ignore
+                      pending_path, state_path, trunk_tips)
     import pyanalyze, standalone, status  # type: ignore
 
-ADAPTER_VERSION = "0.4.0"
+ADAPTER_VERSION = "0.4.1"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
@@ -1560,6 +1562,9 @@ class WeftAdapter:
         self.worktrees: Dict[str, None] = {}
         self._watch: Dict[str, dict] = {}
         self.work_shas: List[str] = []
+        # Repo paths this session's change edited (newest last): a HEAD move counts as its work
+        # (x_work) only when the commits it brings touch one of them (see _own_commit).
+        self.edited_files: Dict[str, None] = {}
         self.last_tips: Optional[Dict[str, str]] = None
         self._trunk: Optional[Tuple[Optional[str], float]] = None
         self._land_spawned_at = -1e9
@@ -2370,6 +2375,11 @@ class WeftAdapter:
         if not writes:
             return
         diff = "".join(unified_diff(r, b, a) for r, b, a in rels)
+        for r, _, _ in rels:  # the files this session's change edited: what its own commits hold
+            self.edited_files.pop(r, None)
+            self.edited_files[r] = None
+        while len(self.edited_files) > 400:
+            self.edited_files.pop(next(iter(self.edited_files)))
         event = self._event([r for r, _, _ in rels], reads, writes, diff, tool, call_id, "post_tool_call")
         verdict = self._submit("commit", event, call_id)
         self.log(f"commit {[r for r, _, _ in rels]} -> {verdict.get('verdict')} seq {verdict.get('seq')}")
@@ -2512,6 +2522,10 @@ class WeftAdapter:
                     continue
                 work = (not snap["pull"] and (commit_time(wt, after) or 0) >= snap["t"] - 5
                         and not any(is_ancestor(wt, after, t) for t in snap["tips"].values()))
+                if work and not self._own_commit(wt, before, after):
+                    work = False
+                    self.log(f"[{self.cfg.repo}] HEAD of {wt} moved to {after[:12]} during {tool}, by commits "
+                             f"touching none of this change's edited files: not its work (x_work false)")
                 if work and after not in self.work_shas:
                     self.work_shas = (self.work_shas + [after])[-20:]
                 self._defer(lambda sha=after, w=work: self._checkpoint(sha, w, tool, call_id))
@@ -2522,6 +2536,25 @@ class WeftAdapter:
                 self.request_land("retrying a pending land")
         except Exception as err:  # fail open
             self.log(f"[{self.cfg.repo}] watch_end failed open: {err!r}")
+
+    def _own_commit(self, wt: str, before: str, after: str) -> bool:
+        """Whether a HEAD move that looks like a new commit (made during the call, not on trunk
+        before it) is this session's work: the commits it brings (``merge-base(before, after)..
+        after``) touch a file the change edited. Another process can move a worktree this session
+        watches during the call (a card's merge in the shared main checkout); that commit is new
+        and off the old trunk too, but holds someone else's files. A session that has recorded no
+        edits (a retry run committing an earlier run's work) keeps the old rule: land.py checks
+        the change's logged files before it lands anything."""
+        if not self.edited_files:
+            return True
+        base = (git(wt, "merge-base", before, after) or "").strip()
+        if not base:
+            return True  # unrelated histories: git cannot tell, fail open as before
+        touched = files_touched(wt, base, after)
+        if touched is None:
+            return True
+        prefix = self.scope.prefix_for(wt)
+        return paths_overlap([prefix + t for t in touched], self.edited_files)
 
     def _checkpoint(self, sha: str, work: bool, tool: str, call_id: str) -> None:
         event = {"kind": "checkpoint", "base_seq": self._effective_base(), "payload": {"sha": sha, "x_work": work},
