@@ -1,5 +1,5 @@
 name: weft
-version: 0.4.1
+version: 0.4.2
 manifest_version: 2
 description: "Edit-time coordination for coding agents: reports every edit to a Weft gateway (local by default) and puts conflict diagnostics from other agents into your agent's tool results before it overwrites their work. Tools weft_status / weft_inbox, /weft command, Desktop live-feed pane. Silent until a checkout is linked and its agent token is configured in Hermes."
 author: "Weft (github.com/celador/weft)"

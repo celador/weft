@@ -205,7 +205,10 @@ rejected alternatives: docs/design.md "Auto-land".
 
 - What the plugin records: around every `terminal` / `execute_code` call it compares the HEAD of
   each worktree the session works in (also when the command `cd`s there from a scratch dir) and
-  the trunk tips. A moved HEAD → `checkpoint {sha, x_work}` (`x_work: true` = the session's own new
+  the trunk tips. Since adapter 0.4.2 a session works in its kanban workspace, its edit-tool
+  targets, and a worktree where one of its calls changed files or committed; a worktree it only
+  named (a sibling's diff, `ls` of the main checkout) is not watched, and another live card's
+  kanban workspace is never checkpointed. A moved HEAD → `checkpoint {sha, x_work}` (`x_work: true` = the session's own new
   commit: made during the call, not on trunk before it, not a pull, and, since adapter 0.4.1, the
   commits it brings touch a file the session's change edited; a merge another card made in a
   checkout this session also watches is `x_work: false`). A moved trunk, `kanban_complete` /

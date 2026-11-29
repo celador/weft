@@ -69,7 +69,7 @@ except ImportError:  # pragma: no cover
                       pending_path, state_path, trunk_tips)
     import pyanalyze, standalone, status  # type: ignore
 
-ADAPTER_VERSION = "0.4.1"
+ADAPTER_VERSION = "0.4.2"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
@@ -457,6 +457,79 @@ def terminal_scan(name: str, args: dict, base: str) -> Tuple[List[str], CommandS
 def terminal_dirs(args: dict, base: str) -> List[str]:
     """``terminal_scan``'s directories for a ``terminal`` call."""
     return terminal_scan("terminal", args, base)[0]
+
+
+# git subcommands that move HEAD. A call that runs one in a worktree works there: that worktree's
+# HEAD move during the call can be the call's own commit (``WeftAdapter.watch_end``).
+GIT_HEAD_VERBS = {"commit", "merge", "rebase", "pull", "cherry-pick", "revert", "checkout", "switch", "reset", "am"}
+GIT_HEAD_WRITE = re.compile(r"\bgit\b[^|;&]*\b(?:" + "|".join(sorted(GIT_HEAD_VERBS)) + r")\b")
+_GIT_VALUE_OPTS = {"-c", "--namespace", "--exec-path", "--config-env"}
+_ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def git_head_writes(command: Any, cwd: Optional[str]) -> Tuple[List[str], bool]:
+    """Where ``command`` runs a git subcommand that moves HEAD (``GIT_HEAD_VERBS``): the ``-C``
+    directory of each such git invocation, else the directory it runs in (``cwd``, followed
+    through each ``cd <literal dir>``). The flag is True when one of them cannot be placed (a
+    variable, ``--git-dir``, a git inside a quoted command, text that does not parse): the caller
+    then counts every directory the call names. A command with no such subcommand: ([], False)."""
+    if not isinstance(command, str) or not GIT_HEAD_WRITE.search(command):
+        return [], False
+    words, _ = _shell_words(command)
+    if words is None:
+        return [], True
+    home = os.path.expanduser("~")
+
+    def place(raw: str, base: Optional[str]) -> Optional[str]:
+        raw = _HOME_VAR.sub(lambda _: home, raw)
+        if "$" in raw or "`" in raw or (raw.startswith("~") and raw != "~" and not raw.startswith("~/")):
+            return None
+        path = os.path.expanduser(raw)
+        if not os.path.isabs(path):
+            if base is None:
+                return None
+            path = os.path.join(base, path)
+        return os.path.normpath(path)
+
+    out: List[str] = []
+    unplaced = False
+    here = cwd
+    start = True
+    for i, w in enumerate(words):
+        if w in _COMMAND_START:
+            start = True
+            continue
+        if not start:
+            continue
+        if _ASSIGNMENT.match(w) or w == "env":
+            continue  # `X=1 git commit`, `env X=1 git commit`: the command is the next word
+        start = False
+        if w in ("cd", "pushd"):
+            nxt = words[i + 1] if i + 1 < len(words) and words[i + 1] not in _COMMAND_START else "~"
+            here = place(nxt, here) if nxt != "-" else None
+            continue
+        if os.path.basename(w) != "git":
+            continue
+        j, where = i + 1, here
+        while j < len(words) and words[j].startswith("-") and words[j] not in _COMMAND_START:
+            opt = words[j]
+            if opt == "-C" and j + 1 < len(words):
+                where = place(words[j + 1], where)
+                j += 2
+            elif opt in _GIT_VALUE_OPTS:
+                j += 2
+            else:
+                if opt.startswith(("--git-dir", "--work-tree")):
+                    where = None
+                j += 1
+        if j < len(words) and words[j] in GIT_HEAD_VERBS:
+            if where is None:
+                unplaced = True
+            elif where not in out:
+                out.append(where)
+    if not out and not unplaced:
+        unplaced = True  # the text names one (`sh -c 'git commit'`, a script line) but no word does
+    return out, unplaced
 
 
 # ------------------------------------------------------------------------------------------
@@ -1359,6 +1432,8 @@ SNAPSHOT_WORKERS = 8           # worktrees snapshotted in parallel around one ca
 WORKTREE_LIST_TTL_S = 2.0
 BUSY_STALE_S = 6 * 3600.0      # a capture window that never closed stops counting after this
 MAX_WINDOWS = 16               # capture windows kept per worktree (terminal) and for edits
+OWNER_TTL_S = 2.0              # other sessions' kanban workspaces are re-read at most this often
+OWNER_FRESH_S = 1800.0         # status files older than this are not read for them (dead sessions)
 _SNAP_POOL: Optional[ThreadPoolExecutor] = None
 _SNAP_POOL_LOCK = threading.Lock()
 _WORKTREE_LISTS: Dict[str, Tuple[float, List[str]]] = {}
@@ -1476,6 +1551,12 @@ def base_dir(task_id: Any = "") -> str:
     return os.environ.get("HERMES_KANBAN_WORKSPACE") or hermes_session_cwd(task_id) or os.getcwd()
 
 
+def kanban_workspace() -> str:
+    """This process's kanban card workspace (realpath), "" outside a kanban worker."""
+    ws = os.environ.get("HERMES_KANBAN_WORKSPACE", "").strip()
+    return os.path.realpath(ws) if ws and os.path.isabs(ws) else ""
+
+
 def normalize_tool(name: Any) -> str:
     n = str(name or "")
     for prefix in ("mcp__", "functions."):
@@ -1548,18 +1629,36 @@ class WeftAdapter:
             # alternatives, never checked against each other), the change is the conversation.
             change += f"/{session_key}"
         self.change = os.environ.get("WEFT_HERMES_CHANGE", "").strip() or change
+        # The kanban card's workspace (this process's task): published in the status file, so
+        # every other session leaves that worktree's changes and HEAD moves to this one.
+        self.workspace = kanban_workspace()
         self.rec = status.Recorder(
             status.status_dir(config.log_path.parent) if config.log_path else None,
             {"route": config.route_key, "repo": config.repo, "agent": config.agent, "change": self.change,
              "task": dict(self.task), "mode": config.mode, "profile": config.profile, "url": config.url,
              "kind": status.gateway_kind(config.url), "worktree": config.route or "",
+             "workspace": self.workspace,
              "adapter": ADAPTER_VERSION, "source": "standalone" if config.links is not None else "installer"})
         self._hb_thread: Optional[threading.Thread] = None
         self._hb_enabled = heartbeat
         self._closed = False
-        # auto-land (0.3): worktrees this session works in, HEAD/trunk snapshots around tool
-        # calls that can run git, and the session's own work commits (hints for land.py).
+        # Worktrees this session WORKS in (0.4.2): its kanban workspace, edit-tool targets, and a
+        # worktree where one of its terminal calls changed files (a call that names it) or made
+        # a commit. Only these are snapshotted around every call ("own") and have their HEAD
+        # moves checkpointed. A worktree a call only names (`git -C .worktrees/t_x diff`, `ls
+        # ~/code/repo/...`) is captured for that call alone and never becomes one of them.
         self.worktrees: Dict[str, None] = {}
+        hit = self.scope.locate_dir(self.workspace) if self.workspace else None
+        self.home: Optional[str] = hit[0] if hit and hit[1] == config.route_key else None
+        if self.home:
+            self.worktrees[self.home] = None
+        # call id -> worktrees the call runs a HEAD-moving git command in that are not (yet) the
+        # session's: watched for that call only (see watch_end)
+        self._call_writes: Dict[str, List[str]] = {}
+        # worktree -> the change whose kanban workspace it is (another live session), cached
+        self._owners: Optional[Tuple[float, Dict[str, str]]] = None
+        # auto-land (0.3): HEAD/trunk snapshots around tool calls that can run git, and the
+        # session's own work commits (hints for land.py).
         self._watch: Dict[str, dict] = {}
         self.work_shas: List[str] = []
         # Repo paths this session's change edited (newest last): a HEAD move counts as its work
@@ -2055,10 +2154,14 @@ class WeftAdapter:
 
         - ``named``: the call's leading ``cd``/``git -C`` target, its workdir (else the session's
           directory) and every directory a literal path in it names (``terminal_scan``);
-        - ``own``: every worktree this session worked in before, whatever the command says (a
-          script or a build can write there without naming it);
+        - ``own``: every worktree this session works in (``self.worktrees``), whatever the
+          command says (a script or a build can write there without naming it);
         - ``wide``: when the call is opaque (a variable, ``$(...)``, an unparsed directory change,
           inline code, a bound hit, ``execute_code``...), every worktree of the repo.
+
+        Naming a worktree does not make it the session's: only a change there (``_post_terminal``)
+        or a commit there (``watch_end``) does. A ``named`` worktree the call runs a HEAD-moving
+        git command in (``git_head_writes``) is HEAD-watched for this call too.
 
         The parse only adds worktrees; an opaque call does not depend on it. ``post_tool_call``
         diffs each snapshot, and a ``git commit`` (any spelling, for an opaque call) first asks
@@ -2101,21 +2204,48 @@ class WeftAdapter:
             return part
 
         parts = _pool_map(take, worktrees)
-        for wt, reach in plan.items():
-            if reach == "named":
-                self.worktrees.setdefault(wt, None)
-        self._open_window(call_id, runs=[wt for wt, r in plan.items() if r != "wide"])
+        writes = self._head_writes(name, args, base, plan)
+        if writes:
+            self._call_writes[call_id] = writes
+            while len(self._call_writes) > 64:
+                self._call_writes.pop(next(iter(self._call_writes)))
+        # Another live session's kanban workspace is left to it: no window here, so that session
+        # never takes this one's capture for its own (see _workspace_owner).
+        self._open_window(call_id, runs=[wt for wt, r in plan.items()
+                                         if r != "wide" and not self._workspace_owner(wt)])
         pend = parts[0]
         pend.more = parts[1:]
         with self.lock:
             self.pending[pend.call_id] = pend
         return None
 
+    def _head_writes(self, name: str, args: dict, base: str, plan: Dict[str, str]) -> List[str]:
+        """The call's worktrees (``named`` or ``own``) it runs a HEAD-moving git command in, by
+        ``git_head_writes``; when one cannot be placed, also every ``named`` one, marked with a
+        ``?`` prefix (guessed: watched, but never taken from another card's workspace)."""
+        if not any(r in ("named", "own") for r in plan.values()):
+            return []
+        command = args.get("code") if name in OPAQUE_TOOLS else args.get("command")
+        if name in OPAQUE_TOOLS:
+            dirs, unplaced = [], bool(isinstance(command, str) and GIT_HEAD_WRITE.search(command))
+        else:
+            cwd = args.get("workdir") or base
+            dirs, unplaced = git_head_writes(command, cwd if isinstance(cwd, str) else None)
+        out: List[str] = []
+        for d in dirs:
+            hit = self.scope.locate_dir(_existing_dir(d) or d)
+            if hit and plan.get(hit[0]) in ("named", "own") and hit[0] not in out:
+                out.append(hit[0])
+        if unplaced:
+            out += ["?" + wt for wt, r in plan.items() if r == "named" and wt not in out]
+        return out
+
     def abandon(self, call_id: str) -> None:
         """The call another adapter blocked never runs: forget its snapshot and activity."""
         with self.lock:
             pend = self.pending.pop(call_id, None) if call_id else None
         self._watch.pop(call_id or "anon", None)
+        self._call_writes.pop(call_id, None)
         if pend:
             self._close_window(pend.call_id, drop=True)
 
@@ -2205,6 +2335,61 @@ class WeftAdapter:
                 if parent == p:
                     return time.time()
                 p = parent
+
+    def _workspace_owner(self, worktree: str) -> Optional[str]:
+        """The change of another live session (this process or another Hermes process, from its
+        status file) whose kanban card workspace is ``worktree``: that card works there, so this
+        session never reports that worktree's file changes from a terminal capture or checkpoints
+        its HEAD moves, even outside that session's capture windows. Never this session's own
+        workspace. Cached for ``OWNER_TTL_S``; fails open (None)."""
+        if not worktree or worktree == self.home:
+            return None
+        now = time.monotonic()
+        cached = self._owners
+        if cached is None or now - cached[0] > OWNER_TTL_S:
+            try:
+                cached = (now, self._read_owners())
+            except Exception as err:  # fail open
+                self.log(f"[{self.cfg.repo}] reading other sessions' workspaces failed open: {err!r}")
+                cached = (now, {})
+            self._owners = cached
+        return cached[1].get(worktree)
+
+    def _read_owners(self) -> Dict[str, str]:
+        found: List[Tuple[str, str]] = []  # (workspace, change)
+        for other in list(_LIVE_ADAPTERS):
+            if other is not self and not other._closed and other.change != self.change and other.workspace:
+                found.append((other.workspace, other.change))
+        directory = self.rec.directory
+        if directory is not None:
+            try:
+                files = list(directory.glob("*.json"))
+            except OSError:
+                files = []
+            fresh = time.time() - OWNER_FRESH_S
+            for f in files:
+                if f == self.rec.path:
+                    continue
+                try:
+                    if f.stat().st_mtime < fresh:
+                        continue  # a live session's heartbeat rewrites its file every ~30 s
+                    snap = json.loads(f.read_text())
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(snap, dict) or snap.get("ended") or snap.get("pid") == os.getpid():
+                    continue
+                ws, change = snap.get("workspace"), snap.get("change")
+                if not (isinstance(ws, str) and ws and change and change != self.change):
+                    continue
+                if status.pid_alive(snap.get("pid")):
+                    found.append((ws, str(change)))
+        out: Dict[str, str] = {}
+        for ws, change in found:
+            hit = self.scope.locate_dir(ws) if os.path.isdir(ws) else None
+            wt = hit[0] if hit else os.path.realpath(ws)
+            if wt != self.home:
+                out.setdefault(wt, change)
+        return out
 
     def _claimed_elsewhere(self, worktree: str, path: str) -> Optional[str]:
         """Another live session (another change, in this process or another Hermes process)
@@ -2438,6 +2623,14 @@ class WeftAdapter:
             self.log(f"[{self.cfg.repo}] git status failed in {worktree}: {pend.tool} changes there not captured")
         moved = bool(head and pend.head and head != pend.head)
         if changes:
+            owner = self._workspace_owner(worktree)
+            if owner:
+                # another live kanban card's workspace: its own session reports what changes
+                # there, also outside its capture windows (a background job, a build)
+                self.log(f"[{self.cfg.repo}] {len(changes)} file(s) changed in {worktree} during {pend.tool}; "
+                         f"left to {owner}, whose kanban workspace it is")
+                changes = []
+        if changes:
             kept = []
             for change in changes:
                 other = self._claimed_elsewhere(worktree, change[0].abs)
@@ -2449,8 +2642,12 @@ class WeftAdapter:
                 else:
                     kept.append(change)
             changes = kept
-            if changes:
+            if changes and pend.reach == "named" and worktree not in self.worktrees:
+                # the call named this worktree and changed files there: the session works in it
+                # now. A change an opaque call's wide capture saw is reported but does not make
+                # its worktree the session's (it may be anyone's process writing there).
                 self.worktrees.setdefault(worktree, None)
+                self.log(f"[{self.cfg.repo}] {pend.tool} changed files in {worktree}: this session works there now")
         if not changes:
             if not moved and self.session and time.monotonic() - self.last_drain > DRAIN_EVERY_S:
                 self.last_drain = time.monotonic()
@@ -2496,9 +2693,18 @@ class WeftAdapter:
                 return
             tips = self._tips(git_dir)
             heads = {wt: (git(wt, "rev-parse", "HEAD") or "").strip() or None for wt in list(self.worktrees)}
+            # worktrees the call runs a HEAD-moving git command in that are not the session's yet
+            # (`cd ~/github/x && ... && git commit` from a scratch dir): watched for this call only
+            marked = (self._call_writes.pop(call_id, None) if call_id else None) or []
+            placed = [w for w in marked if not w.startswith("?")]
+            writes = [w.lstrip("?") for w in marked]
+            writes = [wt for wt in writes if wt not in heads and os.path.isdir(wt)]
+            for wt in writes:
+                heads[wt] = (git(wt, "rev-parse", "HEAD") or "").strip() or None
             if len(self._watch) > 64:
                 self._watch.pop(next(iter(self._watch)))
-            self._watch[key] = {"t": time.time(), "tips": tips, "heads": heads, "pull": bool(GIT_PULL.search(command))}
+            self._watch[key] = {"t": time.time(), "tips": tips, "heads": heads, "writes": writes,
+                                "placed": placed, "pull": bool(GIT_PULL.search(command))}
             prev = self.last_tips if self.last_tips is not None else self._swept_tips()
             if prev is not None and tips != prev:
                 self.request_land("trunk moved since the last check")
@@ -2516,9 +2722,18 @@ class WeftAdapter:
         try:
             git_dir = self._git_dir()
             tips = self._tips(git_dir) if git_dir else {}
+            writes = snap.get("writes") or []
+            placed = snap.get("placed") or []
             for wt, before in snap["heads"].items():
                 after = (git(wt, "rev-parse", "HEAD") or "").strip() or None
                 if not (before and after and after != before):
+                    continue
+                owner = self._workspace_owner(wt)
+                if owner and wt not in placed:
+                    # another live card's workspace; only a git command this call itself ran there
+                    # (`git -C <it> commit`, `cd <it> && git merge`) makes the move this session's
+                    self.log(f"[{self.cfg.repo}] HEAD of {wt} moved to {after[:12]} during {tool}: left to "
+                             f"{owner}, whose kanban workspace it is (no checkpoint)")
                     continue
                 work = (not snap["pull"] and (commit_time(wt, after) or 0) >= snap["t"] - 5
                         and not any(is_ancestor(wt, after, t) for t in snap["tips"].values()))
@@ -2526,6 +2741,14 @@ class WeftAdapter:
                     work = False
                     self.log(f"[{self.cfg.repo}] HEAD of {wt} moved to {after[:12]} during {tool}, by commits "
                              f"touching none of this change's edited files: not its work (x_work false)")
+                if wt in writes:
+                    # not the session's worktree: only a commit the call made there is checkpointed,
+                    # and makes the session work there from now on
+                    if not work:
+                        self.log(f"[{self.cfg.repo}] HEAD of {wt} moved to {after[:12]} during {tool}, not by "
+                                 f"a commit of this call: not this session's worktree, no checkpoint")
+                        continue
+                    self.worktrees.setdefault(wt, None)
                 if work and after not in self.work_shas:
                     self.work_shas = (self.work_shas + [after])[-20:]
                 self._defer(lambda sha=after, w=work: self._checkpoint(sha, w, tool, call_id))

@@ -112,8 +112,14 @@ adapter snapshots (`git status` plus a stat signature of every dirty file, in pa
 
 - **named**: those directories, plus every directory a literal path in the command names
   (absolute, `~`, `$HOME`, or relative to its cwd);
-- **own**: every worktree the conversation worked in before, whatever the command says (a
-  script or a build can write there without naming it);
+- **own**: every worktree the conversation works in, whatever the command says (a script or a
+  build can write there without naming it). Since adapter 0.4.2 that is its kanban card's
+  workspace, the worktrees its edit tools wrote to, a worktree where a call that named it changed
+  files, and one where a call ran a HEAD-moving git command (`commit`, `merge`, `rebase`, `pull`,
+  `checkout`, `switch`, `reset`, `cherry-pick`, `revert`, `am`) and made a new commit. A worktree
+  a call only names (`git -C .worktrees/t_x diff`, `ls ~/code/repo/...`) is captured for that call
+  and never becomes the conversation's: its later changes are not reported as this session's
+  edits and its HEAD moves are not checkpointed;
 - **wide**, when the call is *opaque*: every worktree of every repo the conversation works in,
   plus every project whose folder name the call mentions. A call is opaque when the parse cannot
   vouch for it: a `$`/backquote expansion (`${HOME:-/x}`, `$WT`, `$(...)`), a directory change
@@ -124,7 +130,10 @@ adapter snapshots (`git status` plus a stat signature of every dirty file, in pa
 An opaque call that mentions `commit` runs the commit gate in every repo it is captured in. A
 change in a worktree another live session worked in during the call (same process, or another
 Hermes process's status file) is left to that session's own capture, so no change is reported
-twice. Measured cost of the wide capture on 4–12 worktrees: about 35 ms before and 35 ms after
+twice. Another live kanban card's workspace (its status file publishes `workspace`) is left to
+that card altogether: no file change there is reported from a terminal capture and no HEAD move
+there is checkpointed, even outside its capture windows (a background job, a build). Edit-tool
+writes are still this session's wherever they land. Measured cost of the wide capture on 4–12 worktrees: about 35 ms before and 35 ms after
 the call. What stays out of reach: a program that writes into a repo the conversation never
 touched without naming its folder (for example a script that builds the path from data).
 

@@ -548,6 +548,91 @@ class AdapterWatch(TmpCase):
         own = g(self.r, "rev-parse", "HEAD")
         self.assertEqual(self.checkpoints()[-1]["payload"], {"sha": own, "x_work": True})
 
+    # -- t_6532575a: a worktree the session only names is not its own ---------------------------
+
+    def worktree(self, name):
+        wt = self.r / ".worktrees" / name
+        g(self.r, "worktree", "add", "-q", "-b", f"wt/{name}", str(wt))
+        return wt
+
+    def test_cd_edit_and_commit_from_a_scratch_dir_without_edit_tools(self):
+        # lawnstarter: a scratch-dir worker that edits and commits in a repo from the terminal
+        # alone still works there (checkpoint x_work, then the repo is its own)
+        a = self.adapter()
+        g(self.r, "checkout", "-qb", "milestone-2")
+        self.shell(f"cd {self.r} && echo work > a.txt && git add -A && git commit -m work", "t1",
+                   lambda: ((self.r / "a.txt").write_text("work\n"), g(self.r, "add", "-A"),
+                            g(self.r, "commit", "-qm", "work")))
+        s = g(self.r, "rev-parse", "HEAD")
+        self.assertEqual([c["payload"] for c in self.checkpoints()], [{"sha": s, "x_work": True}])
+        self.assertIn(str(self.r), a.worktrees)
+        self.shell("git checkout master && git merge --no-ff milestone-2", "t2",
+                   lambda: (g(self.r, "checkout", "-q", "master"),
+                            g(self.r, "merge", "-q", "--no-ff", "milestone-2", "-m", "Merge")))
+        self.assertIn(f"hermes-default/t_aaaaaaaa={s}", self.spawned[-1])
+
+    def test_a_named_sibling_worktree_is_not_watched_or_checkpointed(self):
+        own, sib = self.worktree("t_aaaaaaaa"), self.worktree("t_bbbbbbbb")
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(own)
+        a = self.adapter()
+        self.assertEqual(list(a.worktrees), [str(own)])
+        # reads the sibling's diff and the main checkout (the kanban-worker skill says to)
+        self.shell(f"git -C {sib} log --oneline -3", "t1", lambda: None)
+        self.shell(f"ls {self.r}/README.md && cd {self.r} && git log -1", "t2", lambda: None)
+        self.assertEqual(list(a.worktrees), [str(own)], "naming a worktree does not make it the session's")
+        # the sibling commits while this session runs a build; another card merges into main
+        self.shell("sleep 0", "t3", lambda: commit(sib, "b.txt", msg="b [t_bbbbbbbb]"))
+        g(self.r, "merge", "-q", "--no-ff", "wt/t_bbbbbbbb", "-m", "Merge t_bbbbbbbb")
+        self.shell(f"git -C {sib} status && git -C {self.r} log -1", "t4",
+                   lambda: commit(sib, "b2.txt", msg="b2 [t_bbbbbbbb]"))
+        self.assertEqual(self.checkpoints(), [], "no HEAD move of a worktree it only read is its checkpoint")
+        self.assertEqual(a.work_shas, [])
+        # its own commit in its own worktree still is
+        self.shell(f"cd {own} && echo work > a.txt && git add -A && git commit -m mine", "t5",
+                   lambda: ((own / "a.txt").write_text("work\n"), g(own, "add", "-A"), g(own, "commit", "-qm", "mine")))
+        mine = g(own, "rev-parse", "HEAD")
+        self.assertEqual([c["payload"] for c in self.checkpoints()], [{"sha": mine, "x_work": True}])
+
+    def test_a_merge_in_a_named_checkout_by_another_process_is_not_checkpointed(self):
+        # hermes-ios #4043: a session that once ran `cd <main checkout> && ...` checkpointed the
+        # merges other cards made there for itself
+        own = self.worktree("t_aaaaaaaa")
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(own)
+        self.adapter()
+        self.edit(".worktrees/t_aaaaaaaa/a.txt", "work\n", "e1")
+        g(self.r, "checkout", "-qb", "other")
+        commit(self.r, "a.txt", "theirs\n", "theirs touches the same file [t_bbbbbbbb]")
+        g(self.r, "checkout", "-q", "master")
+        self.shell(f"cd {self.r} && git log --oneline -3", "t1", lambda: None)
+        self.shell(f"cd {self.r} && git status", "t2",
+                   lambda: g(self.r, "merge", "-q", "--no-ff", "other", "-m", "Merge other [t_bbbbbbbb]"))
+        self.assertEqual(self.checkpoints(), [])
+        self.assertTrue(self.spawned, "trunk moved: the land check still runs")
+        self.assertFalse(any(x.startswith("hermes-default/t_aaaaaaaa=") for x in self.spawned[-1]))
+
+    def test_a_live_sibling_cards_workspace_is_never_checkpointed(self):
+        # hermes-ios #4083: t_d647d617's worktree had become t_a125bf68's through a wrong capture,
+        # and its WIP commit was checkpointed as t_a125bf68's work
+        own, sib = self.worktree("t_aaaaaaaa"), self.worktree("t_bbbbbbbb")
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(own)
+        a = self.adapter()
+        self.edit(".worktrees/t_bbbbbbbb/a.txt", "edited there\n", "e1")  # an edit tool: its worktree now
+        self.assertIn(str(sib), a.worktrees)
+        status_dir = self.tmp / "status"
+        status_dir.mkdir(exist_ok=True)
+        (status_dir / "sibling-1.json").write_text(json.dumps({
+            "v": 1, "pid": os.getppid(), "change": "hermes-default/t_bbbbbbbb", "ended": False,
+            "workspace": str(sib), "worktrees": {}}))
+        a._owners = None
+        self.shell("sleep 0", "t1", lambda: (g(sib, "add", "-A"), g(sib, "commit", "-qm", "wip [t_bbbbbbbb]")))
+        self.assertEqual(self.checkpoints(), [])
+        self.assertIn("whose kanban workspace it is (no checkpoint)", (self.tmp / "default.log").read_text())
+        # a commit this session's own command makes there is still its own
+        (sib / "a.txt").write_text("edited there again\n")
+        self.shell(f"git -C {sib} commit -qam mine", "t2", lambda: g(sib, "commit", "-qam", "mine"))
+        self.assertEqual([c["payload"] for c in self.checkpoints()],
+                         [{"sha": g(sib, "rev-parse", "HEAD"), "x_work": True}])
+
     def test_trunk_moved_by_another_process_triggers_a_check(self):
         self.adapter()
         self.edit("a.txt", "work\n", "e1")
