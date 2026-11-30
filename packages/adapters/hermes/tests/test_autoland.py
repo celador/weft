@@ -633,6 +633,18 @@ class AdapterWatch(TmpCase):
         self.assertEqual([c["payload"] for c in self.checkpoints()],
                          [{"sha": g(sib, "rev-parse", "HEAD"), "x_work": True}])
 
+    def test_a_kanban_workspace_lookup_that_fails_is_fail_open(self):
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(self.r)
+
+        class BadScope:
+            def __getattr__(self, name):
+                raise AttributeError(name)
+        a = WeftAdapter(self.cfg, client=FakeClient(), analyzer=object(), heartbeat=False,  # type: ignore[arg-type]
+                        scope=BadScope())  # type: ignore[arg-type]
+        self.assertIsNone(a.home)
+        self.assertEqual(a.workspace, str(self.r))
+        a.close(close_analyzer=False)
+
     def test_trunk_moved_by_another_process_triggers_a_check(self):
         self.adapter()
         self.edit("a.txt", "work\n", "e1")

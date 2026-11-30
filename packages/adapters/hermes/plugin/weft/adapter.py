@@ -1648,8 +1648,12 @@ class WeftAdapter:
         # moves checkpointed. A worktree a call only names (`git -C .worktrees/t_x diff`, `ls
         # ~/code/repo/...`) is captured for that call alone and never becomes one of them.
         self.worktrees: Dict[str, None] = {}
-        hit = self.scope.locate_dir(self.workspace) if self.workspace else None
-        self.home: Optional[str] = hit[0] if hit and hit[1] == config.route_key else None
+        self.home: Optional[str] = None
+        try:
+            hit = self.scope.locate_dir(self.workspace) if self.workspace else None
+            self.home = hit[0] if hit and hit[1] == config.route_key else None
+        except Exception as err:  # fail open: the workspace is then only a named directory
+            self.log(f"[{config.repo}] kanban workspace lookup failed open: {err!r}")
         if self.home:
             self.worktrees[self.home] = None
         # call id -> worktrees the call runs a HEAD-moving git command in that are not (yet) the
