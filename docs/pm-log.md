@@ -433,3 +433,9 @@ Append-only. One dated entry per heartbeat that changed something.
 - Shipped adapter 0.4.1 to the gateway: `install.py --enforce weft` (default/reader/webmaster now 0.4.1, disable+enable; 7 new project repos synced). Rationale: the fix stops wrong auto-lands (29 in 14 days per the card's replay), so it should run live now rather than wait for the next adapter card.
 - t_6532575a (sibling-worktree capture, the open item in design.md) running; it touches the same adapter files and merges main itself. t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
 - Security impact: adapter only decides less often that a commit is the session's own; no new data stored or sent.
+
+## 2026-11-29 22:07 — Landed sibling-worktree capture fix (t_6532575a, adapter 0.4.2)
+- wt/t_6532575a (072e74e, ec859c6, b773ad7) gate green in the worktree (`--no-bail`, GATE_EXIT=0; hermes 235 py + 14 vitest), merged 7b9e455, pushed; on main `@weft/adapter-hermes` typecheck + tests green (14 vitest + 235 py OK). weft_land: already landed (#3668). Worktree + branch removed.
+- Shipped adapter 0.4.2 to the gateway: `install.py --enforce weft,hermes-ios,weft-demo-site,lawnstarter-take-home,cfp-run` (default/reader/webmaster reloaded via disable+enable; 91/91 repos synced). Rationale: completes the two-part fix with t_4819223d so sessions stop capturing sibling worktrees' edits and HEAD moves live right away.
+- Board clean: 0 running/blocked/todo; t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
+- Security impact: none (no token/scope change; status file adds local card workspace path under 0600 status dir; read-only git calls; nothing new sent to gateway).
