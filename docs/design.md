@@ -267,6 +267,25 @@ WCP v0.1 is specified in `docs/protocol/wcp-v0.md` (normative; implemented by `p
   session also captures sibling worktrees' file changes as its own edits when no live capture
   window of the owner covers them (t_a125bf68 #4050 recorded t_0e593df8's UI test), which can
   still make the files check pass for a foreign commit (#4043).
+- Source fix (t_6532575a, adapter 0.4.2): naming a worktree no longer makes it the session's. A
+  session works in its kanban workspace, its edit-tool targets, a worktree where a call that
+  names it changed files, and one where a call ran a HEAD-moving git command (placed by
+  `git_head_writes`: the `-C` dir of each `git commit/merge/rebase/pull/checkout/...`, else the
+  dir it runs in, following `cd`) and made a new commit. Only those are snapshotted around every
+  call and HEAD-watched; a worktree a call only names is captured for that call and dropped
+  after it. Each status file now publishes the card's `workspace`, and another live card's
+  workspace is left to that card altogether (no terminal-captured change, no checkpoint), also
+  outside its capture windows: #4050 was t_0e593df8's background `sed`, seen by the wide capture
+  of t_a125bf68's 7-minute wait loop, and #4003 t_d647d617's edit seen by a `sleep 240` loop;
+  no window of the owner covered either. An opaque call's wide capture
+  still reports changes in other worktrees (fail-open coverage of `rm $WT/x`), but they no longer
+  make the worktree the session's. A worker's own `scripts/land_card.sh` merge in the main
+  checkout is no longer checkpointed (the script's git is not in the command text); land.py finds
+  the branch commit on trunk either way. Replay of the transcripts against the logs (63
+  hermes-ios, 9 otto-cloud, 9 storygrove-app card sessions): 135/4/2 of 766/113/84 terminal
+  capture events are not produced; of the 73/15/7 live lands of those changes, the wrong
+  #3882, #4043 and #4132 are no longer made, t_31024e97 lands at its real merge (#4172), the rest
+  are unchanged, and no replayed land brings a commit that is not its card's.
 - Adapter fix found by the live landing check: a rebase checkpoint's verdict repeats the still
   unacked `trunk` item, which re-set the adapter's rebase floor right after the commit cleared
   it, so a rebased agent's next edit of a landed symbol was blocked with `stale_overwrite`. The

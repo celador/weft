@@ -173,13 +173,73 @@ class StructuralCaptureTests(Workspace):
 
     def test_own_worktrees_are_compared_around_every_call(self):
         os.environ["HERMES_KANBAN_WORKSPACE"] = str(self.scratch)
-        self.call(f"cd {self.wt} && git status")  # the session now works in t_2
+
+        def touch():
+            (self.wt / "src" / "new.md").write_text("made here\n")
+        self.call(f"cd {self.wt} && echo made here > src/new.md", touch)  # the session now works in t_2
         before = len(self.edits())
 
         def apply():  # a script run from elsewhere edits t_2 without naming it
             (self.wt / "src" / "a.md").write_text("from a script\n")
         self.call("sh build.sh", apply, workdir=str(self.scratch))
         self.assertEqual([f for f, _ in self.edits()[before:]], [["src/a.md"]])
+
+    # -- t_6532575a: naming a worktree does not make it the session's ----------------------------
+
+    def test_a_worktree_the_session_only_read_is_not_its_own(self):
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(self.scratch)
+        for cmd in (f"cd {self.wt} && git status", f"git -C {self.wt} diff main -- src",
+                    f"ls {self.wt}/src/a.md"):
+            self.call(cmd)
+        a = self.r.adapter_for("alpha", "")
+        self.assertNotIn(str(self.wt), a.worktrees)
+
+        def apply():  # the card that owns t_2 edits it while this session runs something else
+            (self.wt / "src" / "a.md").write_text("the owner's edit\n")
+        self.call("sh build.sh", apply, workdir=str(self.scratch))
+        self.assertEqual(self.edits(), [], "a later change in a worktree it only read is not its edit")
+        self.assertFalse(any(w[-1] == f"c{self.n}" for w in a.activity.get(str(self.wt), {}).get("runs", [])),
+                         "and it publishes no capture window there for that call")
+        self.restore()
+        # a call that names it and changes a file there is this session's, and from then on it works there
+        self.call(f"cd {self.wt} && sh fix.sh", self.rm())
+        self.assertEqual([f for f, _ in self.edits()], [["src/a.md"]])
+        self.assertIn(str(self.wt), a.worktrees)
+
+    def test_a_live_sibling_cards_workspace_is_left_to_it_outside_its_windows(self):
+        # hermes-ios #4050/#4003: a long opaque wait loop's wide capture took a sibling card's
+        # edit (made by a background job, outside the sibling's capture windows) as its own
+        os.environ["HERMES_KANBAN_WORKSPACE"] = str(self.scratch)
+        status_dir = self.tmp / "status"
+        status_dir.mkdir(exist_ok=True)
+        other = {"v": 1, "pid": os.getppid(), "change": "hermes-other/t_2", "updated_at": time.time(),
+                 "ended": False, "workspace": str(self.wt), "worktrees": {}}  # no window covers anything
+        (status_dir / "other-1.json").write_text(json.dumps(other))
+        with env(HOME=str(self.tmp)):
+            self.call("for i in $(seq 1 2); do sleep 0; done; rm ${HOME:-/x}/github/alpha/.worktrees/t_2/src/a.md",
+                      self.rm())
+        self.restore()
+        self.call(f"cd {self.wt} && sed -i '' s/a/b/ src/a.md", self.rm())
+        self.assertEqual(self.edits(), [], "a live card's workspace: its own session reports its changes")
+        self.restore()
+        other["ended"] = True
+        (status_dir / "other-1.json").write_text(json.dumps(other))
+        time.sleep(weft_adapter.OWNER_TTL_S + 0.1)
+        self.call(f"cd {self.wt} && sed -i '' s/a/b/ src/a.md", self.rm())
+        self.assertEqual([f for f, _ in self.edits()], [["src/a.md"]], "the card ended: this call's change")
+
+    def test_git_head_writes_places_each_head_moving_git_command(self):
+        from weft.adapter import git_head_writes
+        h = os.path.expanduser("~")
+        self.assertEqual(git_head_writes("git -C /a log && ls /b", "/w"), ([], False))
+        self.assertEqual(git_head_writes("cd /a && git add -A && git commit -m x", "/w"), (["/a"], False))
+        self.assertEqual(git_head_writes("git -C /a diff; git -C /b commit -am x", "/w"), (["/b"], False))
+        self.assertEqual(git_head_writes("X=1 git -c user.name=n merge --no-ff y", "/w"), (["/w"], False))
+        self.assertEqual(git_head_writes("cd ~/r && git -C .worktrees/t rebase main", "/w"),
+                         ([f"{h}/r/.worktrees/t"], False))
+        self.assertTrue(git_head_writes("git -C $WT commit -am x", "/w")[1])
+        self.assertTrue(git_head_writes("sh -c 'git commit -am x'", "/w")[1])
+        self.assertTrue(git_head_writes("git --git-dir=/a/.git commit", "/w")[1])
 
     # -- MergeSafe P3: bounds ------------------------------------------------------------------
 
