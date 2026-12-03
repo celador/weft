@@ -439,3 +439,11 @@ Append-only. One dated entry per heartbeat that changed something.
 - Shipped adapter 0.4.2 to the gateway: `install.py --enforce weft,hermes-ios,weft-demo-site,lawnstarter-take-home,cfp-run` (default/reader/webmaster reloaded via disable+enable; 91/91 repos synced). Rationale: completes the two-part fix with t_4819223d so sessions stop capturing sibling worktrees' edits and HEAD moves live right away.
 - Board clean: 0 running/blocked/todo; t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
 - Security impact: none (no token/scope change; status file adds local card workspace path under 0600 status dir; read-only git calls; nothing new sent to gateway).
+
+## 2026-12-03 01:50 — Fixed red CI audit on main (ws advisory)
+- CI Gate on cc228ff (John's merge of the Irios Cloud run t_1749def6, README-only) failed only in the `audit` job: new high advisory GHSA-37g9-w4hg-h9qr for `ws` <8.23.0 (via wrangler/miniflare). Not caused by the merge.
+- Added pnpm override `"ws@>=8.0.0 <8.23.0": "^8.23.0"` (all ws now 8.23.1); local `pnpm audit --prod --audit-level high` clean apart from the 2 already-ignored GHSAs; full gate on main `--no-bail` GATE_EXIT=0. Committed 9652de6, pushed; CI Gate green (gate/audit/secrets/licenses). Rationale: dependency security fix, smallest change, faster than a card.
+- weft_land `--recent 5`: nothing new (t_1749def6 has no hermes-default change); `--sweep --repo weft` dry-run: no open changes.
+- Note: the Irios Cloud lane commits run metadata (`.irios/runs/<task>/<run>.json`, card body + tenant name) to public main; harmless here, but it is the cloud lane's design, so keep card bodies sent to cloud free of private details.
+- Board unchanged: t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
+- Security impact: patches a DoS advisory in a transitive dev/runtime dep (wrangler toolchain); no behavior change.
