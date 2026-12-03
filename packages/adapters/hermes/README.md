@@ -258,3 +258,9 @@ the system `land` for each merged change so its claims are released and other ca
 `trunk_advanced`: run it after every merge into main (`--recent N` to catch up, `--dry-run` to
 preview). Details, token and log: docs/runbook.md "PM landings → Weft land". Live check:
 `scripts/verify_land_live.py`. B8's landing queue replaces it.
+
+## Irios Cloud worker
+
+Cards John sends to Irios Cloud run as the agent `hermes-cloud`, each in its own container.
+Each card is one Weft change named `hermes-cloud/<task id>`, worked on branch `wt/<task id>`.
+John's computer lands it with `weft_land.py --sweep` once the branch is merged into trunk.
