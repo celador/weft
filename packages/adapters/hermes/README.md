@@ -264,3 +264,4 @@ preview). Details, token and log: docs/runbook.md "PM landings → Weft land". L
 Cards John sends to Irios Cloud run as the agent `hermes-cloud`, each in its own container.
 Each card is one Weft change named `hermes-cloud/<task id>`, worked on branch `wt/<task id>`.
 John's computer lands it with `weft_land.py --sweep` once the branch is merged into trunk.
+A comment on a running card is steered into the run.
