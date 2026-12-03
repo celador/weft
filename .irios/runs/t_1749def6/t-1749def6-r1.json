@@ -1,0 +1,33 @@
+{
+ "schema": "irios.run/1",
+ "task": {
+  "id": "t_1749def6",
+  "board": "otto",
+  "title": "Docs: note the Irios Cloud worker in the Hermes adapter README (weft, retry)",
+  "body": "Repo ~/github/weft (live check of run containers, card t_af6c914b; retry of t_9522cce5, which stopped before any model call because weft's first push to its Artifacts project was over the 64 MiB limit).\n\nIn `packages/adapters/hermes/README.md` add a short section \"Irios Cloud worker\" (3-5 lines): cards John sends to Irios Cloud run as agent `hermes-cloud`, each in its own container; each card is one Weft change named `hermes-cloud/<task id>`; John's computer lands it with `weft_land.py --sweep`.\n\nChange nothing else. Never contact anyone.",
+  "assignee": "cloud",
+  "priority": 3,
+  "created_at": 1796267121
+ },
+ "comments": [],
+ "run": {
+  "run_id": "t-1749def6-r1",
+  "tenant": "john-kathryn",
+  "fork": "john-kathryn.weft-weft-t-1749def6-r1",
+  "size": "standard-1",
+  "kanban_run": 753,
+  "created_at": "2026-12-03T03:05:49.829Z"
+ },
+ "lane": {
+  "repo": "weft",
+  "github": "celador/weft",
+  "trunk": "main",
+  "base_sha": "c231e56ac26761de65e3289222c2d59af783624a",
+  "weft_repo": "weft",
+  "weft_change": "hermes-cloud/t_1749def6",
+  "mode": "advise",
+  "rules_sha256": "3dda3d6175822cee682cc564b31a0807e1d4124038db01942e2ad6e780db31b1",
+  "context_sha256": "ccbc349018dcc9dc3b8e67c4b4ccc20d975145de296c88f3fe2c65d23fefaacc",
+  "follow_ups": 2
+ }
+}
