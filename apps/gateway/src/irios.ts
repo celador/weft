@@ -16,6 +16,9 @@
 //   GET    /v1/irios/runs/status     ?tenant=&project=&task=  claim status (waits / contended / open errors / holds)
 //                                    and the newest revision with what ProcessRevision found
 //   POST   /v1/irios/runs/land-ok    {tenant, project, task, sha?}  -> {allow, trunkSha, sha, ref, reason, ...}
+//   POST   /v1/irios/runs/push       {tenant, project, task, sha, before?}  report a run-branch push the queue has not
+//                                    delivered (a push within seconds of the subscription's creation is not
+//                                    delivered at all); same path as the queue event, idempotent per (change, sha)
 //   POST   /v1/irios/runs/landed     {tenant, project, task, sha, before}  record the landing (WCP `land`, D1)
 //   DELETE /v1/irios/runs            ?tenant=&project=&task=[&delete_fork=1]  abandon the change
 //
@@ -25,7 +28,7 @@
 import { artifactsErrorCode, withRepo, type ArtifactsLike } from "@weft/artifacts";
 import type { EventDraft, EventRecord } from "@weft/protocol";
 import type { ClaimStatus, Grant, Result } from "@weft/sequencer";
-import { abandonInCoordinator, bindingFor, iriosNs, publicChange, subscriber, type ArtifactsEnv, type ChangeRow, type Kit, type TrunkRow } from "./artifacts";
+import { abandonInCoordinator, bindingFor, ingest, iriosNs, publicChange, subscriber, type ArtifactsEnv, type ChangeRow, type Kit, type TrunkRow } from "./artifacts";
 import type { Registry } from "./registry";
 import { REPO_NAME, sha256Hex } from "./registry";
 
@@ -148,6 +151,15 @@ export async function iriosRoute(req: Request, env: IriosEnv, k: IriosKit, path:
     k.authorize(g, "system", n.repo);
     if (body.sha !== undefined && (typeof body.sha !== "string" || !SHA.test(body.sha))) k.fail("invalid_message", "sha must be a 40-hex commit id", { issues: [{ path: "/sha", message: SHA.source }] });
     return k.json(await landOk(env, k, n, body.sha as string | undefined));
+  }
+  if (path === "/v1/irios/runs/push" && m === "POST") {
+    const g = await k.authenticate(req);
+    const body = ((await k.readJson(req)) ?? {}) as Record<string, unknown>;
+    const n = names(k, body);
+    k.authorize(g, "system", n.repo);
+    if (typeof body.sha !== "string" || !SHA.test(body.sha)) k.fail("invalid_message", "sha must be a 40-hex commit id", { issues: [{ path: "/sha", message: SHA.source }] });
+    if (body.before !== undefined && (typeof body.before !== "string" || !SHA.test(body.before))) k.fail("invalid_message", "before must be a 40-hex commit id", { issues: [{ path: "/before", message: SHA.source }] });
+    return reportPush(env, k, n, body.sha as string, (body.before as string | undefined) ?? null, typeof body.subject === "string" ? body.subject.slice(0, 200) : undefined, g.principal);
   }
   if (path === "/v1/irios/runs/landed" && m === "POST") {
     const g = await k.authenticate(req);
@@ -354,6 +366,32 @@ export async function landOk(env: IriosEnv, k: Kit, n: Names, sha?: string): Pro
     reason: "ok",
     ...(claims ? { claims } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------- push (queue fallback)
+
+const ZERO = "0".repeat(40);
+
+/** A run-branch push reported by otto-cloud: recorded exactly as the queue would (checkpoint, revision, ProcessRevision). */
+async function reportPush(env: IriosEnv, k: Kit, n: Names, sha: string, before: string | null, subject: string | undefined, by: string): Promise<Response> {
+  const row = await changeRow(env, k, n);
+  if (!row) k.fail("not_found", `change ${n.change} not found (POST /v1/irios/runs first)`);
+  if (row!.status !== "open") k.fail("invalid_reference", `change ${n.change} is ${row!.status}`);
+  const envelope = {
+    type: "cf.artifacts.repo.pushed",
+    source: { type: "artifacts.repo", namespace: row!.namespace, repoName: row!.fork },
+    metadata: { eventTimestamp: new Date().toISOString(), eventSubscriptionId: `reported-by:${by}` },
+    payload: {
+      ref: `refs/heads/${row!.default_branch}`,
+      before: before ?? ZERO,
+      after: sha,
+      commits: [{ id: sha, message: subject ?? "reported push", timestamp: new Date().toISOString(), parents: before ? [before] : [] }],
+      totalCommitsCount: 1,
+      commitsTruncated: false,
+    },
+  };
+  const out = await ingest(envelope, env);
+  return k.json({ type: "irios.push", repo: n.repo, change: n.change, sha, status: out.status, ...(out.seq !== undefined ? { seq: out.seq } : {}) }, out.status === "recorded" ? 201 : 200);
 }
 
 // ---------------------------------------------------------------------------- landed / abandon

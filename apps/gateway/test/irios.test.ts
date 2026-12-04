@@ -255,6 +255,22 @@ describe("Irios runs API", () => {
     expect(row!.status).toBe("landed");
   });
 
+  it("a reported push (queue fallback) is recorded like the event; the late real event does not start a second run", async () => {
+    const w = await world();
+    const p = await project(w);
+    const run = await w.j<Run>("POST", "/v1/irios/runs", w.sys, { tenant: p.tenant, project: p.name, task: "t_rp" }, 201);
+    const tok = await forkToken(w.irios, run.fork.name);
+    const ev = w.irios.push(run.fork.name, { token: tok, ref: "refs/heads/wt/t_rp", after: "9".repeat(40), message: "fix" });
+    const rep = await w.j<{ status: string; seq: number }>("POST", "/v1/irios/runs/push", w.sys, { tenant: p.tenant, project: p.name, task: "t_rp", sha: "9".repeat(40), subject: "fix" }, 201);
+    expect(rep.status).toBe("recorded");
+    expect(w.process.created.map((c) => c.id)).toEqual([ids.process(run.change, "9".repeat(40))]);
+    await w.deliver(ev);
+    expect(w.process.created.length).toBe(1);
+    const again = await w.j<{ status: string }>("POST", "/v1/irios/runs/push", w.sys, { tenant: p.tenant, project: p.name, task: "t_rp", sha: "9".repeat(40) }, 200);
+    expect(again.status).toBe("duplicate");
+    expect((await w.res("POST", "/v1/irios/runs/push", w.sys, { tenant: p.tenant, project: p.name, task: "t_rp", sha: "xyz" })).status).toBe(400);
+  });
+
   it("land-ok refuses failing tests and conflicts, and up-to-date revisions land their own head", async () => {
     const w = await world();
     const p = await project(w);
