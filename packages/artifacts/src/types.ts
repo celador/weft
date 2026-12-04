@@ -64,8 +64,13 @@ export function artifactsErrorCode(e: unknown): ArtifactsErrorCode | undefined {
   const c = (e as { code?: unknown } | null)?.code;
   if (typeof c === "string") return c;
   // RPC errors may lose the property; fall back to the message.
-  const m = e instanceof Error ? /\b(ALREADY_EXISTS|NOT_FOUND|FORK_IN_PROGRESS|IMPORT_IN_PROGRESS|INVALID_REPO_NAME|INVALID_TTL|INVALID_INPUT)\b/.exec(e.message) : null;
-  return m?.[1];
+  const msg = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  const m = /\b(ALREADY_EXISTS|NOT_FOUND|FORK_IN_PROGRESS|IMPORT_IN_PROGRESS|INVALID_REPO_NAME|INVALID_TTL|INVALID_INPUT)\b/.exec(msg);
+  if (m) return m[1];
+  // The production binding's RPC errors carry only prose ("ArtifactsError: Repository not found: <name>.").
+  if (/\b(repository|repo) not found\b/i.test(msg)) return "NOT_FOUND";
+  if (/\balready exists\b/i.test(msg)) return "ALREADY_EXISTS";
+  return undefined;
 }
 
 /** Get a repo handle, run `fn`, and release the RPC capability (the binding's handles are Disposable). */

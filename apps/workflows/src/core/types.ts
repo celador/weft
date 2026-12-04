@@ -153,7 +153,8 @@ export interface JobRequest {
   change: string;
   /** weft-job spec without auth; trunk/fork remotes are filled from `trunk`/`fork`. */
   spec: Record<string, unknown> & { job: "rebase" | "land" | "revert" | "land_batch" };
-  trunk: { name: string; remote: string; branch: string; access: "read" | "write" };
+  /** namespace: the Artifacts namespace of the trunk and its forks (absent = the Worker's own, `ARTIFACTS`). */
+  trunk: { name: string; remote: string; branch: string; access: "read" | "write"; namespace?: string };
   fork?: { name: string; remote: string; branch: string; access: "read" | "write" };
   /** land_batch: one fork per change (read tokens minted for each). */
   forks?: Array<{ name: string; remote: string; branch: string; access: "read" | "write" }>;

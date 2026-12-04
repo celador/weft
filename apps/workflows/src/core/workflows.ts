@@ -16,7 +16,8 @@ import type { BatchItemResult, BestOfNParams, ChangeRow, Deps, JobRequest, JobRe
 
 type Ctx = {
   change: ChangeRow;
-  trunk: { name: string; remote: string; branch: string };
+  /** namespace: the trunk's Artifacts namespace (its forks live there too); picks the binding that mints tokens. */
+  trunk: { name: string; remote: string; branch: string; namespace?: string };
   cfg: RepoConfig;
   title: string | null;
   risk: "low" | "medium" | "high";
@@ -30,7 +31,7 @@ async function loadCtx(store: Store, repo: string, changeId: string): Promise<Ct
   const trunk = await store.trunk(repo);
   if (!trunk) return { skip: `repo ${repo} has no Artifacts trunk` };
   const task = await store.task(repo, change.task);
-  return { change, trunk: { name: trunk.trunk, remote: trunk.remote, branch: trunk.default_branch }, cfg: trunk.cfg, title: task?.title ?? null, risk: task?.risk ?? "medium", criteria: task?.criteria ?? [] };
+  return { change, trunk: { name: trunk.trunk, remote: trunk.remote, branch: trunk.default_branch, namespace: trunk.namespace }, cfg: trunk.cfg, title: task?.title ?? null, risk: task?.risk ?? "medium", criteria: task?.criteria ?? [] };
 }
 
 function jobFor(ctx: Ctx, job: "rebase" | "land", sha: string, extra: Record<string, unknown>, access: { trunk: "read" | "write"; fork: "read" | "write" }): JobRequest {
@@ -633,7 +634,7 @@ export async function revertOperation(p: RevertOperationParams, step: StepLike, 
     const trunk = await store.trunk(p.repo);
     if (!trunk) return { missing: `repo ${p.repo} has no Artifacts trunk` };
     const change = op.change_id ? await store.change(p.repo, op.change_id) : null;
-    return { op, before: landing?.before_sha ?? null, after: landing?.after_sha ?? op.sha!, trunk: { name: trunk.trunk, remote: trunk.remote, branch: trunk.default_branch }, cfg: trunk.cfg, task: change?.task ?? landing?.task ?? null, agent: change?.agent ?? null };
+    return { op, before: landing?.before_sha ?? null, after: landing?.after_sha ?? op.sha!, trunk: { name: trunk.trunk, remote: trunk.remote, branch: trunk.default_branch, namespace: trunk.namespace }, cfg: trunk.cfg, task: change?.task ?? landing?.task ?? null, agent: change?.agent ?? null };
   });
   if ("missing" in target) return { status: "failed", reason: target.missing };
   if ("done" in target) return { status: "already_reverted", reverts_op_id: target.done };

@@ -6,6 +6,7 @@ main = "src/index.ts"
 compatibility_date = "2026-10-03"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = false   # never expose *.workers.dev: that subdomain isn't ours to show (see AGENTS.md)
+preview_urls = false  # no per-version *.workers.dev preview URLs either
 routes = [{ pattern = "weft-sandbox.elier.ai", custom_domain = true }]
 
 [observability]

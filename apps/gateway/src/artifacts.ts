@@ -11,7 +11,8 @@
 //   DELETE /v1/repos/{repo}/changes/{change}        system  abandon: unsubscribe + delete fork, and tell the
 //                                                           coordinator (releases dependency holds, WCP §6.7)
 //   POST /v1/repos/{repo}/system/trunk-token        system  short-lived trunk token (landing, B8)
-//   POST /v1/admin/artifacts/repos                  admin   bind (or create) a repo's Artifacts trunk
+//   POST /v1/admin/artifacts/repos                  admin   bind (or create) a repo's Artifacts trunk; `namespace`
+//                                                           picks the binding (env namespace, or `irios` = IRIOS_ARTIFACTS)
 //   GET|POST /v1/admin/artifacts/subscriptions      admin   pending subscriptions (operator reconcile)
 //
 // Queue `weft-artifacts-events` <- per-fork Queues event subscriptions (`pushed`).
@@ -27,6 +28,12 @@ export interface ArtifactsEnv {
   /** Artifacts binding (namespace = WEFT_ARTIFACTS_NAMESPACE). Tests inject a fake. */
   ARTIFACTS?: ArtifactsLike;
   WEFT_ARTIFACTS_NAMESPACE?: string;
+  /**
+   * Second Artifacts binding: Irios Cloud projects (namespace = WEFT_IRIOS_NAMESPACE, default `irios`). A repo bound
+   * to that namespace (artifacts_repos.namespace) routes every Artifacts call (forks, tokens, deletes) here.
+   */
+  IRIOS_ARTIFACTS?: ArtifactsLike;
+  WEFT_IRIOS_NAMESPACE?: string;
   /** For per-fork event subscriptions (Cloudflare API). */
   WEFT_CF_ACCOUNT_ID?: string;
   WEFT_EVENTS_QUEUE_ID?: string;
@@ -61,7 +68,7 @@ const MAX_CANDIDATES = 10;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
-type ChangeRow = {
+export type ChangeRow = {
   id: string;
   repo: string;
   task: string;
@@ -80,17 +87,29 @@ type ChangeRow = {
   created_at: number;
   updated_at: number;
 };
-type TrunkRow = { repo: string; namespace: string; trunk: string; default_branch: string; remote: string; created_at: number };
+export type TrunkRow = { repo: string; namespace: string; trunk: string; default_branch: string; remote: string; created_at: number };
 
 function db(env: ArtifactsEnv, k: Kit): D1Database {
   if (!env.WEFT_DB) k.fail("internal", "D1 binding WEFT_DB is not configured");
   return env.WEFT_DB!;
 }
-function artifacts(env: ArtifactsEnv, k: Kit): ArtifactsLike {
-  if (!env.ARTIFACTS) k.fail("internal", "Artifacts binding ARTIFACTS is not configured");
-  return env.ARTIFACTS!;
-}
 const ns = (env: ArtifactsEnv) => env.WEFT_ARTIFACTS_NAMESPACE ?? "weft";
+export const iriosNs = (env: ArtifactsEnv) => env.WEFT_IRIOS_NAMESPACE ?? "irios";
+
+/** The Artifacts binding that serves `namespace` (the env's own namespace, or the Irios one), else undefined. */
+export function bindingFor(env: ArtifactsEnv, namespace: string): ArtifactsLike | undefined {
+  if (namespace === ns(env)) return env.ARTIFACTS;
+  if (namespace === iriosNs(env)) return env.IRIOS_ARTIFACTS;
+  return undefined;
+}
+/** Namespaces a repo may be bound to on this gateway. */
+export const namespaces = (env: ArtifactsEnv) => [ns(env), iriosNs(env)];
+
+function artifacts(env: ArtifactsEnv, k: Kit, namespace: string = ns(env)): ArtifactsLike {
+  const a = bindingFor(env, namespace);
+  if (!a) k.fail("internal", `no Artifacts binding for namespace ${namespace} (${namespace === iriosNs(env) ? "IRIOS_ARTIFACTS" : "ARTIFACTS"} is not configured)`);
+  return a!;
+}
 
 export function subscriber(env: ArtifactsEnv): EventSubscriber | null {
   if (env.WEFT_EVENT_SUBSCRIBER) return env.WEFT_EVENT_SUBSCRIBER;
@@ -105,7 +124,7 @@ async function trunkOf(env: ArtifactsEnv, k: Kit, repo: string): Promise<TrunkRo
   return t!;
 }
 
-function publicChange(c: ChangeRow) {
+export function publicChange(c: ChangeRow) {
   return {
     change: c.id,
     repo: c.repo,
@@ -187,7 +206,7 @@ export async function artifactsRoute(req: Request, env: ArtifactsEnv, k: Kit, re
       const body = ((await k.readJson(req, true)) ?? {}) as { scope?: unknown; ttl?: unknown };
       const scope: TokenScope = body.scope === "read" ? "read" : "write";
       const ttl = ttlOf(k, body.ttl, DEFAULT_TOKEN_TTL);
-      const t = await withRepo(artifacts(env, k), row!.fork, (r) => r.createToken(scope, ttl));
+      const t = await withRepo(artifacts(env, k, row!.namespace), row!.fork, (r) => r.createToken(scope, ttl));
       return k.json({ type: "token", change: id, remote: row!.remote, token: { plaintext: t.plaintext, scope, expires_at: t.expiresAt } }, 201);
     }
     if (m === "GET") {
@@ -206,7 +225,7 @@ export async function artifactsRoute(req: Request, env: ArtifactsEnv, k: Kit, re
       const notes: string[] = [];
       const sub = subscriber(env);
       if (row!.subscription_id && sub) await sub.unsubscribe(row!.subscription_id).catch((e) => notes.push(`unsubscribe: ${(e as Error).message}`));
-      const deleted = await artifacts(env, k).delete(row!.fork).catch((e) => (notes.push(`delete fork: ${(e as Error).message}`), false));
+      const deleted = await artifacts(env, k, row!.namespace).delete(row!.fork).catch((e) => (notes.push(`delete fork: ${(e as Error).message}`), false));
       await db(env, k)
         .prepare(`UPDATE changes SET status = 'abandoned', subscription_status = CASE WHEN subscription_id IS NULL THEN subscription_status ELSE 'deleted' END, updated_at = ? WHERE id = ?`)
         .bind(Date.now(), id)
@@ -234,7 +253,7 @@ export async function artifactsRoute(req: Request, env: ArtifactsEnv, k: Kit, re
     const body = ((await k.readJson(req, true)) ?? {}) as { scope?: unknown; ttl?: unknown };
     const scope: TokenScope = body.scope === "read" ? "read" : "write";
     const ttl = ttlOf(k, body.ttl, 600);
-    const tok = await withRepo(artifacts(env, k), t.trunk, (r) => r.createToken(scope, ttl));
+    const tok = await withRepo(artifacts(env, k, t.namespace), t.trunk, (r) => r.createToken(scope, ttl));
     return k.json({ type: "token", repo, trunk: t.trunk, remote: t.remote, branch: t.default_branch, token: { plaintext: tok.plaintext, scope, expires_at: tok.expiresAt } }, 201);
   }
   return null;
@@ -353,7 +372,7 @@ async function createCandidates(req: Request, env: ArtifactsEnv, k: Kit, repo: s
   const ttl = ttlOf(k, body.ttl, DEFAULT_TOKEN_TTL);
   const trunk = await trunkOf(env, k, repo);
   const d = db(env, k);
-  const a = artifacts(env, k);
+  const a = artifacts(env, k, trunk.namespace);
   const now = Date.now();
   await d
     .prepare(
@@ -417,13 +436,17 @@ async function createCandidates(req: Request, env: ArtifactsEnv, k: Kit, repo: s
 export async function artifactsAdmin(req: Request, env: ArtifactsEnv, k: Kit, path: string): Promise<Response | null> {
   const m = req.method;
   if (path === "/v1/admin/artifacts/repos" && m === "POST") {
-    const body = (await k.readJson(req)) as { repo?: unknown; trunk?: unknown; create?: unknown; default_branch?: unknown; config?: unknown };
+    const body = (await k.readJson(req)) as { repo?: unknown; trunk?: unknown; create?: unknown; default_branch?: unknown; config?: unknown; namespace?: unknown };
     if (body.config !== undefined && (typeof body.config !== "object" || body.config === null || Array.isArray(body.config)))
       k.fail("invalid_message", "config must be an object", { issues: [{ path: "/config", message: "object" }] });
     const repo = str(body.repo, 64);
     if (!repo) k.fail("invalid_message", "repo required", { issues: [{ path: "/repo", message: "string" }] });
     const trunk = str(body.trunk, 63) ?? repo!;
-    const a = artifacts(env, k);
+    // namespace: the env's own (default) or the Irios one; a repo's namespace routes all its Artifacts calls.
+    const namespace = body.namespace === undefined ? ns(env) : str(body.namespace, 63);
+    if (!namespace || !namespaces(env).includes(namespace))
+      k.fail("invalid_message", `namespace must be one of ${namespaces(env).join(", ")}`, { issues: [{ path: "/namespace", message: "enum" }] });
+    const a = artifacts(env, k, namespace!);
     let info: { defaultBranch: string; remote: string };
     if (body.create === true) {
       try {
@@ -437,7 +460,7 @@ export async function artifactsAdmin(req: Request, env: ArtifactsEnv, k: Kit, pa
       try {
         info = await withRepo(a, trunk, (r) => r.info());
       } catch (e) {
-        if (artifactsErrorCode(e) === "NOT_FOUND") k.fail("not_found", `Artifacts repo ${trunk} not found in namespace ${ns(env)} (pass create:true)`);
+        if (artifactsErrorCode(e) === "NOT_FOUND") k.fail("not_found", `Artifacts repo ${trunk} not found in namespace ${namespace} (pass create:true)`);
         throw e;
       }
     }
@@ -447,9 +470,9 @@ export async function artifactsAdmin(req: Request, env: ArtifactsEnv, k: Kit, pa
          ON CONFLICT (repo) DO UPDATE SET namespace = excluded.namespace, trunk = excluded.trunk, default_branch = excluded.default_branch, remote = excluded.remote,
            config = COALESCE(excluded.config, artifacts_repos.config)`,
       )
-      .bind(repo, ns(env), trunk, info!.defaultBranch, info!.remote, Date.now(), body.config === undefined ? null : JSON.stringify(body.config))
+      .bind(repo, namespace, trunk, info!.defaultBranch, info!.remote, Date.now(), body.config === undefined ? null : JSON.stringify(body.config))
       .run();
-    return k.json({ type: "artifacts.repo", repo, namespace: ns(env), trunk, default_branch: info!.defaultBranch, remote: info!.remote, ...(body.config !== undefined ? { config: body.config } : {}) }, 201);
+    return k.json({ type: "artifacts.repo", repo, namespace, trunk, default_branch: info!.defaultBranch, remote: info!.remote, ...(body.config !== undefined ? { config: body.config } : {}) }, 201);
   }
   if (path === "/v1/admin/artifacts/subscriptions" && m === "GET") {
     const rows = await db(env, k).prepare(`SELECT * FROM changes WHERE status = 'open' AND subscription_status IN ('pending', 'failed') ORDER BY created_at`).all<ChangeRow>();

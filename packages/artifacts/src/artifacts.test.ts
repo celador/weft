@@ -16,6 +16,7 @@ import {
   ZERO_SHA,
 } from "./index";
 import { MemoryArtifacts } from "./memory";
+import { artifactsErrorCode } from "./types";
 import { git, GitArtifacts, landByPush, lsRemote } from "./git";
 
 // A real `cf.artifacts.repo.pushed` message body captured from the live queue on 2026-10-04.
@@ -41,6 +42,17 @@ const LIVE_PUSH = JSON.stringify({
     totalCommitsCount: 1,
     commitsTruncated: false,
   },
+});
+
+describe("artifactsErrorCode", () => {
+  it("reads the code, the code in the message, or the production binding's prose", () => {
+    expect(artifactsErrorCode(Object.assign(new Error("x"), { code: "FORK_IN_PROGRESS" }))).toBe("FORK_IN_PROGRESS");
+    expect(artifactsErrorCode(new Error("ArtifactsError: NOT_FOUND repo"))).toBe("NOT_FOUND");
+    // Seen live from the irios namespace (RPC drops `code`):
+    expect(artifactsErrorCode(new Error("ArtifactsError: Repository not found: john-kathryn.weft-x-t_1."))).toBe("NOT_FOUND");
+    expect(artifactsErrorCode(new Error("Repository john-kathryn.x already exists"))).toBe("ALREADY_EXISTS");
+    expect(artifactsErrorCode(new Error("boom"))).toBeUndefined();
+  });
 });
 
 describe("naming", () => {

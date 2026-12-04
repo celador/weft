@@ -321,6 +321,13 @@ Agent push: `git -c http.extraHeader="Authorization: Bearer $TOKEN" push $REMOTE
 
 Live proof (creates and deletes a throwaway trunk/fork/subscription): `pnpm --filter @weft/artifacts test:live`.
 
+Production (`weft-gateway`, `weft-workflows`, `weft-sandbox`, D1 `weft`, queue `weft-artifacts-events` id
+`570c4108375b472d929ce459b8eea6b7`) serves Irios Cloud projects in the Artifacts namespace `irios` (second binding
+`IRIOS_ARTIFACTS`): API, names, secrets and the queue fallback in [irios-runs.md](irios-runs.md). Operator files
+(mode 600, never printed): `~/.config/weft/prod-admin-token`, `prod-irios-cloud-token`, `prod-workflows-system-token`,
+`prod-workflows-token`, `prod-sandbox-token`. Deploy each with `pnpm exec wrangler deploy --env=""` (sandbox:
+`node scripts/stage.mjs` first, Docker running).
+
 ## Web UI (apps/web)
 
 Preview: `https://weft-web-preview.elier.ai` (operator key in

@@ -6,6 +6,7 @@ main = "src/index.ts"
 compatibility_date = "2026-10-03"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = false   # never expose *.workers.dev: that subdomain isn't ours to show (see AGENTS.md)
+preview_urls = false  # no per-version *.workers.dev preview URLs either
 routes = [{ pattern = "weft-workflows.elier.ai", custom_domain = true }]
 
 [observability]
@@ -13,6 +14,8 @@ enabled = true
 
 [vars]
 WEFT_GATEWAY_URL = "https://weft-gateway.elier.ai"
+WEFT_ARTIFACTS_NAMESPACE = "weft"
+WEFT_IRIOS_NAMESPACE = "irios"
 # B10 evidence: previews served by weft-previews, model calls through AI Gateway `default`
 # (the `weft` gateway cannot be created with wrangler OAuth; switch once John creates it).
 WEFT_PREVIEWS_URL = "https://weft-previews.elier.ai"
@@ -63,6 +66,11 @@ database_id = "d2cbb845-8748-4c45-8697-abbeb505eb95"
 binding = "ARTIFACTS"
 namespace = "weft"
 
+# Irios Cloud projects: jobs on repos bound to namespace `irios` mint their git tokens here (src/artifacts-ns.ts).
+[[artifacts]]
+binding = "IRIOS_ARTIFACTS"
+namespace = "irios"
+
 [[services]]
 binding = "SANDBOX"
 service = "weft-sandbox"
@@ -84,6 +92,7 @@ routes = [{ pattern = "weft-workflows-preview.elier.ai", custom_domain = true }]
 
 [env.preview.vars]
 WEFT_GATEWAY_URL = "https://weft-gateway-preview.elier.ai"
+WEFT_ARTIFACTS_NAMESPACE = "weft-preview"
 WEFT_PREVIEWS_URL = "https://weft-previews-preview.elier.ai"
 AI_GATEWAY_ID = "default"
 

@@ -241,6 +241,31 @@ export type QueueEntry = {
   held_by?: string[];
 };
 
+/** Another change's live claim on a key this change wrote or claims (SqlCoordinator.claimStatus). */
+export type ClaimHolder = { key: string; change: string; agent: string; task?: string; firm: boolean; seq: Seq; expires_at: string };
+
+/** SqlCoordinator.claimStatus: one change's live claim picture (system API for run pools; not a WCP message). */
+export type ClaimStatus = {
+  type: "claim.status";
+  repo: string;
+  change: string;
+  /** false = no agent session ever named the change (nothing claimed, nothing to wait for). */
+  known: boolean;
+  agent?: string;
+  task?: string;
+  landed: boolean;
+  state: "unknown" | "landed" | "blocked" | "claim_wait" | "claim_die" | "held" | "claim_contended" | "clear";
+  policy: ArbitrationPolicy;
+  /** The change's own live claims. */
+  claims: Array<{ key: string; firm: boolean; source: string; seq: Seq; expires_at: string }>;
+  /** Senior changes holding keys this change needs: wait for them (wound-wait) or retreat (wait-die). */
+  waits: Array<ClaimHolder & { outcome: "wait" | "die" }>;
+  /** Junior changes holding keys this change needs: they must yield. */
+  contended: ClaimHolder[];
+  open_errors: Diagnostic[];
+  held_by: string[];
+};
+
 const AGENT_KINDS = new Set<EventKind>([
   "intent",
   "edit",
@@ -1259,6 +1284,71 @@ export class SqlCoordinator {
       state: (x) => this.depState(x),
       sameGroup: (a, b) => this.sameGroup(a, b),
     });
+  }
+
+  /**
+   * Live claim picture of one change, for a pool that parks and requeues runs (system API, not a WCP message).
+   * Read-only. For every key the change wrote or claims, the other changes' live (unexpired, non-predicted) claims:
+   *   waits      a senior change holds the key: this change waits (wound-wait `claim_wait`) or retreats (wait-die `claim_die`)
+   *   contended  this change is senior: the holder must yield (`claim_contended`)
+   * plus the change's open errors and the dependencies holding its landing. `state` is the first that applies of
+   * landed, blocked (open errors), claim_wait | claim_die, held, claim_contended, clear.
+   */
+  claimStatus(change: string): ClaimStatus {
+    const c = this.getChange(change);
+    if (!c) return { type: "claim.status", repo: this.repo, change, known: false, landed: false, state: "unknown", policy: this.policy, claims: [], waits: [], contended: [], open_errors: [], held_by: [] };
+    const now = this.now();
+    const group = this.group(change);
+    const own = all<ClaimRow>(this.sql, `SELECT * FROM claims WHERE change_id IN (SELECT id FROM changes WHERE COALESCE(merged_into, id) = ?) ORDER BY ord`, group)
+      .map((r) => this.toClaim(r))
+      .filter((x) => x.expires_at > now);
+    const keys = uniq([
+      ...all<{ key: string }>(this.sql, `SELECT key FROM change_writes WHERE change_id IN (SELECT id FROM changes WHERE COALESCE(merged_into, id) = ?) ORDER BY ord`, group).map((r) => r.key),
+      ...own.map((x) => x.key),
+    ]);
+    const waits: ClaimStatus["waits"] = [];
+    const contended: ClaimStatus["contended"] = [];
+    if (!c.landed) {
+      for (const key of keys) {
+        for (const h of this.activeClaims(key, change, c.agent)) {
+          if (h.source === "predicted") continue;
+          const entry = { key, change: h.change, agent: h.agent, ...(h.task ? { task: h.task } : {}), firm: h.firm, seq: h.seq, expires_at: new Date(h.expires_at).toISOString() };
+          if (this.senior(h.change, change)) waits.push({ ...entry, outcome: this.policy === "wound-wait" ? "wait" : "die" });
+          else contended.push(entry);
+        }
+      }
+    }
+    const open = this.openOf(change);
+    const held = c.landed ? [] : this.dependencies(change).held_by;
+    const state: ClaimStatus["state"] = c.landed
+      ? "landed"
+      : open.length
+        ? "blocked"
+        : waits.length
+          ? this.policy === "wound-wait"
+            ? "claim_wait"
+            : "claim_die"
+          : held.length
+            ? "held"
+            : contended.length
+              ? "claim_contended"
+              : "clear";
+    return {
+      type: "claim.status",
+      repo: this.repo,
+      change,
+      known: true,
+      agent: c.agent,
+      ...(c.task ? { task: c.task } : {}),
+      landed: Boolean(c.landed),
+      state,
+      policy: this.policy,
+      claims: own.map((x) => ({ key: x.key, firm: x.firm, source: x.source, seq: x.seq, expires_at: new Date(x.expires_at).toISOString() })),
+      waits,
+      contended,
+      open_errors: open,
+      held_by: held,
+    };
   }
 
   /**
