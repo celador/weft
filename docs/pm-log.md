@@ -447,3 +447,11 @@ Append-only. One dated entry per heartbeat that changed something.
 - Note: the Irios Cloud lane commits run metadata (`.irios/runs/<task>/<run>.json`, card body + tenant name) to public main; harmless here, but it is the cloud lane's design, so keep card bodies sent to cloud free of private details.
 - Board unchanged: t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
 - Security impact: patches a DoS advisory in a transitive dev/runtime dep (wrangler toolchain); no behavior change.
+
+## 2026-12-03 22:15 — Landed Irios Cloud Artifacts hookup (otto card t_1a3bbab5)
+- wt/irios-artifacts-hookup (c0220bb, 547610a; card on the `otto` board, worktree in this repo) gate green in the worktree (`--no-bail`, GATE_EXIT=0; gateway 203+48+17, workflows 48, sequencer 211), merged 7bae824, pushed. weft_land: landed seq #3754. Worktree + branch removed.
+- Rationale: prod weft-gateway/weft-workflows/weft-sandbox were already deployed from this branch, so main must match production.
+- Spot-check: `GET https://weft-gateway.elier.ai/v1/irios/runs/status` unauthenticated → 401 (route live, auth enforced).
+- Open: WEFT_CF_API_TOKEN needs John in the dashboard (otto card t_1f853ca5, reported on that board); otto-cloud uses POST /v1/irios/runs/push meanwhile.
+- Security impact: new authenticated system API for otto-cloud; separate `irios` Artifacts namespace; `weft` namespace untouched. Docs use John's own tenant name in examples (public repo; same as the cloud lane's run metadata).
+- Board unchanged: t_be804fb4 unmerged by design; t_619cbda1 in triage (OAuth credentials).
