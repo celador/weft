@@ -206,6 +206,10 @@ export class RepoCoordinator extends DurableObject<SequencerEnv> {
   async dependencies(change: string): Promise<Result<ReturnType<SqlCoordinator["dependencies"]>>> {
     return this.read(() => this.j.coord.dependencies(change));
   }
+  /** One change's live claim picture (waits / contended / open errors / holds) for a run pool. Read-only. */
+  async claimStatus(change: string): Promise<Result<ReturnType<SqlCoordinator["claimStatus"]>>> {
+    return this.read(() => this.j.coord.claimStatus(change));
+  }
   async ops(): Promise<Result<ReturnType<SqlCoordinator["ops"]>>> {
     return this.read(() => this.j.coord.ops());
   }

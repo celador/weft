@@ -2,6 +2,7 @@ name = "weft-gateway"
 main = "src/index.ts"
 compatibility_date = "2025-09-06"
 workers_dev = false   # never expose *.workers.dev: that subdomain isn't ours to show (see AGENTS.md)
+preview_urls = false  # no per-version *.workers.dev preview URLs either
 routes = [{ pattern = "weft-gateway.elier.ai", custom_domain = true }]
 
 # One RepoCoordinator per repo (THE ordered log) + one Registry (repos, tokens).
@@ -29,14 +30,20 @@ migrations_dir = "migrations"
 binding = "ARTIFACTS"
 namespace = "weft"
 
+# Irios Cloud projects (otto-cloud docs/RUNS.md §4): repos bound to namespace `irios` (src/irios.ts, /v1/irios/*)
+# route every Artifacts call here. The `weft` namespace above stays as it is.
+[[artifacts]]
+binding = "IRIOS_ARTIFACTS"
+namespace = "irios"
+
 # Per-fork Queues event subscriptions (`pushed`) deliver here; consumer = this Worker's queue().
-# Queue deleted in the 2026-10-22 post-judging wind-down; re-create it (`wrangler queues create <name>`)
-# and restore this block before relying on per-fork push events again.
-# [[queues.consumers]]
-# queue = "weft-artifacts-events"
-# max_batch_size = 10
-# max_batch_timeout = 2
-# max_retries = 8
+# Re-created 2026-12-03 (id 570c4108375b472d929ce459b8eea6b7 = WEFT_EVENTS_QUEUE_ID below) after the
+# 2026-10-22 wind-down deleted it.
+[[queues.consumers]]
+queue = "weft-artifacts-events"
+max_batch_size = 10
+max_batch_timeout = 2
+max_retries = 8
 
 # B8 workflows (script weft-workflows): pushes start ProcessRevision, /land LandChange, /select
 # BestOfN, `undo` RevertOperation, `approve` signals BestOfN.
@@ -66,8 +73,9 @@ script_name = "weft-workflows"
 
 [vars]
 WEFT_ARTIFACTS_NAMESPACE = "weft"
+WEFT_IRIOS_NAMESPACE = "irios"
 WEFT_CF_ACCOUNT_ID = "2d659dee148763a8d64c80135da7165d"
-WEFT_EVENTS_QUEUE_ID = "a8419287d5f34deaa49e8ba10250c2c2"
+WEFT_EVENTS_QUEUE_ID = "570c4108375b472d929ce459b8eea6b7"
 
 [observability]
 enabled = true
@@ -76,6 +84,8 @@ enabled = true
 #   WEFT_ADMIN_TOKEN   operator secret for /v1/admin
 #   WEFT_CF_API_TOKEN  Cloudflare API token with Queues edit (per-fork event subscriptions);
 #                      without it new candidates get subscription_status=pending (see runbook).
+# The preview env has no IRIOS_ARTIFACTS binding on purpose: `irios` holds real tenant projects, and only
+# production weft-gateway serves them (preview's /v1/irios/* answers 503 unavailable).
 
 [env.preview]
 name = "weft-gateway-preview"

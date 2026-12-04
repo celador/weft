@@ -22,6 +22,7 @@ import type { EventDraft, EventRecord } from "@weft/protocol";
 import { bestOfN, landChange, processRevision, revertOperation } from "./core/workflows";
 import { ids } from "./core/ids";
 import { evidenceCaps, type EvidenceEnv } from "./evidence-cf";
+import { artifactsFor } from "./artifacts-ns";
 import type { BestOfNParams, CoordinatorClient, Deps, JobRequest, JobResult, JobRunner, LandChangeParams, OpRow, ProcessRevisionParams, QueueEntry, RevertOperationParams, StepLike } from "./core/types";
 
 export { ids };
@@ -36,7 +37,12 @@ type SandboxStatus = { run: string; state: string; result?: { outcome?: { weft_j
 
 export interface Env extends Omit<EvidenceEnv, "ARTIFACTS"> {
   WEFT_DB: D1Database;
+  /** Artifacts binding of the Worker's own namespace (WEFT_ARTIFACTS_NAMESPACE, default `weft`). */
   ARTIFACTS: ArtifactsLike;
+  WEFT_ARTIFACTS_NAMESPACE?: string;
+  /** Irios Cloud projects (namespace WEFT_IRIOS_NAMESPACE, default `irios`): jobs on repos bound there mint tokens here. */
+  IRIOS_ARTIFACTS?: ArtifactsLike;
+  WEFT_IRIOS_NAMESPACE?: string;
   SANDBOX: SandboxRpc;
   GATEWAY: Fetcher;
   WEFT_GATEWAY_URL: string;
@@ -52,6 +58,7 @@ export interface Env extends Omit<EvidenceEnv, "ARTIFACTS"> {
 
 const TERMINAL = new Set(["succeeded", "failed", "lost", "killed"]);
 const TOKEN_TTL_S = 3600;
+
 
 // ------------------------------------------------------------------ coordinator over the gateway
 
@@ -105,8 +112,10 @@ class SandboxJobs implements JobRunner {
     const existing = await this.env.SANDBOX.status(run).catch(() => undefined);
     if (existing) return { run };
     const remotes: Array<{ remote: string; token: string }> = [];
+    // Trunk and forks share the trunk's namespace (forks are made in it), so one binding mints every token.
+    const arts = artifactsFor(this.env, req.trunk.namespace);
     const mint = async (name: string, remote: string, scope: "read" | "write") => {
-      const t = await withRepo(this.env.ARTIFACTS, name, (r) => r.createToken(scope, TOKEN_TTL_S));
+      const t = await withRepo(arts, name, (r) => r.createToken(scope, TOKEN_TTL_S));
       remotes.push({ remote, token: t.plaintext });
     };
     await mint(req.trunk.name, req.trunk.remote, req.trunk.access);

@@ -21,6 +21,7 @@ import { readSessionCookie, spacesAdmin, spacesRoute, throttleNetwork, throttleS
 import { artifactsAdmin, artifactsRoute, forwardApproval, handleArtifactsBatch, startRevert, type ArtifactsEnv, type Kit } from "./artifacts";
 import { billingAdmin, billingRoute, meterEvent, overAllowance, type BillingKit } from "./billing";
 import { accountsAdmin, accountsRoute, type AccountsEnv, type AccountsKit } from "./accounts";
+import { iriosRoute, type IriosKit } from "./irios";
 import { stripeConfig } from "./stripe";
 
 export { RepoCoordinator } from "@weft/sequencer";
@@ -266,6 +267,11 @@ function kit(env: Env): Kit {
   };
 }
 
+/** The Irios runs API (./irios): the Artifacts kit plus grant-cache reset (rotated agent tokens). */
+function iriosKit(env: Env): IriosKit {
+  return { ...kit(env), dropGrants: () => grantCache.clear() };
+}
+
 function forwardSocket(req: Request, env: Env, repo: string, headers: Record<string, string>): Promise<Response> {
   const h = new Headers(req.headers);
   h.delete("authorization");
@@ -298,6 +304,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   // ----- hosted spaces (`npx weft`): signup, space API, private feed page
   const sp = await spacesRoute(req, env, spacesKit(env), path);
   if (sp) return sp;
+
+  // ----- Irios Cloud runs (otto-cloud): projects in the `irios` Artifacts namespace, one change per task, land-ok
+  if (path.startsWith("/v1/irios/")) {
+    const ir = await iriosRoute(req, env, iriosKit(env), path);
+    if (ir) return ir;
+  }
 
   checkVersion(req);
 
