@@ -128,6 +128,14 @@ recorded 5.3 s → ProcessRevision done (sandbox rebase, cold container) 26.8 s 
 `land` (claims released, op log), a `landings` row, marks the change/task landed and drops the fork's subscription
 (the fork stays; otto-cloud deletes it after 7 days). Repeating it answers 200 `duplicate:true`.
 
+### After landing: GitHub
+
+A landing moves only the Artifacts project's `main` (`<tenant>.<project>`); Weft itself never pushes anywhere else.
+When a repo's source of truth stays on GitHub, the operator mirrors it: otto-cloud's `scripts/project-sync` (run from the
+operator's Mac) fast-forwards the GitHub branch to the landed `main` within about 5 minutes, fast-forwards Artifacts when
+GitHub moved, makes one merge commit when both moved, and never force-pushes either side.
+So GitHub CI (the Gate) runs after that sync, not at land time.
+
 ### `DELETE /v1/irios/runs?tenant=&project=&task=[&delete_fork=1]`
 
 Abandon: unsubscribe, system `release` (abandoned) in the coordinator, change `abandoned`. The fork is kept unless
