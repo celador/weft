@@ -1,0 +1,83 @@
+{
+ "format": "irios.run/0",
+ "run": {
+  "id": "t-04d37bb4-r1",
+  "kind": "new",
+  "parent": null,
+  "kanban_run_id": 482,
+  "idempotency_key": "t_04d37bb4:482",
+  "triggered_by": {
+   "kind": "person",
+   "who": "dashboard"
+  },
+  "started_at": "2026-12-08T12:32:46Z"
+ },
+ "task": {
+  "id": "t_04d37bb4",
+  "board": "weft",
+  "priority": 0,
+  "title": "docs/irios-runs.md: say where a landing goes and how it reaches GitHub (docs only)",
+  "prompt": "Docs only, one small edit. Gate 4 check for otto-cloud card t_dae029d3 (first cloud landing that must reach GitHub main).\n\nIn `docs/irios-runs.md`, add a short section right after the `### POST /v1/irios/runs/landed` section, titled `### After landing: GitHub`, of 3-5 lines saying:\n- A landing moves only the Artifacts project's `main` (`<tenant>.<project>`); Weft itself never pushes anywhere else.\n- When a repo's source of truth stays on GitHub, the operator mirrors it: otto-cloud's `scripts/project-sync` (run from the operator's Mac) fast-forwards the GitHub branch to the landed `main` within about 5 minutes, fast-forwards Artifacts when GitHub moved, makes one merge commit when both moved, and never force-pushes either side.\n- So GitHub CI (the Gate) runs after that sync, not at land time.\n\nChange nothing else: no code, no other files. Commit on your run branch with a message like `docs: irios-runs: where a landing goes [<task id>]`, push, and report.",
+  "comments_through": 0,
+  "comments": []
+ },
+ "resolved": {
+  "profile": {
+   "value": "default",
+   "from": "task"
+  },
+  "skills": {
+   "value": [],
+   "from": "profile"
+  },
+  "model": {
+   "value": null,
+   "from": "profile"
+  },
+  "memory": {
+   "value": "read",
+   "from": "board"
+  },
+  "limits": {
+   "value": {
+    "max_runtime_s": 7200,
+    "max_retries": 2,
+    "budget_usd": null
+   },
+   "from": "board"
+  },
+  "land": {
+   "value": "weft",
+   "from": "board"
+  },
+  "notify": {
+   "value": [
+    "owner"
+   ],
+   "from": "board"
+  },
+  "instructions_sha256": {
+   "value": "2afe22b05af2708ef860b7971b6daa8b2f52bd5e37057122a6ebca7ce0dc811b",
+   "from": "image"
+  },
+  "session": {
+   "value": {
+    "policy": "new",
+    "id": null
+   },
+   "from": "run"
+  }
+ },
+ "pins": {
+  "project": "john-kathryn.weft",
+  "base": {
+   "ref": "main",
+   "sha": "477f8d6d445e7ddb6803a9178c26b568db268579"
+  },
+  "fork": "john-kathryn.weft-weft-t-04d37bb4-r1",
+  "weft_change": "john-kathryn-runs/t_04d37bb4",
+  "image_rev": "54f313952189b89a",
+  "hermes": "v0.22.5",
+  "container": "standard-2"
+ }
+}
