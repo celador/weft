@@ -53,23 +53,29 @@ import sys
 import threading
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # package import inside Hermes; flat import in tests
-    from .wcp import WcpClient, WcpError
+    from .wcp import (WcpClient, WcpError, clamp_timeout, hook_budget, hook_deadline, hook_expired,
+                       hook_left, hook_share)
+    from . import land as _land
     from .land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap, pending_path,
                        state_path, trunk_tips)
     from . import pyanalyze, standalone, status
 except ImportError:  # pragma: no cover
-    from wcp import WcpClient, WcpError  # type: ignore
+    from wcp import (WcpClient, WcpError, clamp_timeout, hook_budget, hook_deadline, hook_expired,
+                       hook_left, hook_share)  # type: ignore
+    import land as _land  # type: ignore
     from land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap,  # type: ignore
                       pending_path, state_path, trunk_tips)
     import pyanalyze, standalone, status  # type: ignore
 
-ADAPTER_VERSION = "0.4.2"
+_land.TIMEOUT_CLAMP = clamp_timeout  # git calls in land.py respect a hook's time budget too
+
+ADAPTER_VERSION = "0.4.3"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
@@ -195,9 +201,12 @@ def space_repo(checkout: str) -> Optional[str]:
 
 def _git_tracks(checkout: str, rel: str) -> bool:
     """True when git tracks ``rel`` in ``checkout`` (or cannot tell: fail closed)."""
+    timeout = clamp_timeout(10.0)
+    if timeout <= 0:
+        return True
     try:
         out = subprocess.run(["git", "-C", checkout, "ls-files", "--", rel], capture_output=True, text=True,
-                             timeout=10, stdin=subprocess.DEVNULL)
+                             timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return True
     return out.returncode != 0 or bool(out.stdout.strip())
@@ -589,6 +598,13 @@ class Config:
     links: Optional["standalone.Links"] = None
     route: str = ""
     settings: Optional["standalone.Settings"] = None
+    # Wall-clock budgets (seconds) of Hermes's tool hooks. Hermes fails a ``pre_tool_call`` hook
+    # closed after 30 s, so the adapter's own work on a hook must end well before that: every
+    # git / network wait inside a hook is clamped to ``hook_budget_s`` in total, and the
+    # worktree snapshots an opaque terminal call takes by the opaque-call rule ("wide") are
+    # best effort within ``capture_budget_s`` (what is not captured by then is left out).
+    hook_budget_s: float = 10.0
+    capture_budget_s: float = 8.0
 
     @property
     def route_key(self) -> str:
@@ -659,7 +675,7 @@ class Config:
             url="", repo="", token="", agent=f"hermes-{profile}", profile=profile, roots=[], mode=st.mode,
             node="", analyzer=analyzer, log_path=log_path, default_mode=st.mode,
             excludes=[_real(x) for x in DEFAULT_EXCLUDES], auto_land=False, links=links, settings=st,
-            async_advise=True)
+            async_advise=True, capture_budget_s=st.capture_budget_s)
 
     @staticmethod
     def load(path: Optional[Path] = None, profile: Optional[str] = None) -> Optional["Config"]:
@@ -1071,6 +1087,9 @@ class Analyzer:
         asked once per node. None when the bundle cannot say (older bundle): every file is then
         sent and the bundle's ``analyzed`` list decides."""
         if self._extensions is None and self.script and not self.broken and not self._paused():
+            left = hook_left()
+            if left is not None and left < 3.0:
+                return self._extensions  # inside a tool hook with little time left: ask on a later call
             node = self.resolved_node()
             if node == self._extensions_node:
                 return None
@@ -1180,6 +1199,9 @@ class Analyzer:
         self.log(f"analyzer paused for {self.DEAD_COOLDOWN:g}s: {why}; whole-file keys meanwhile")
 
     def _ask(self, files: List[dict], root: Optional[str] = None, prefix: str = "") -> Optional[dict]:
+        left = hook_left()
+        if left is not None and left < 0.3:
+            return None  # a tool hook's time budget is spent: whole-file keys for this change
         with self.lock:
             proc = self._start()
             if not proc or not proc.stdin or not proc.stdout:
@@ -1191,7 +1213,7 @@ class Analyzer:
                     request["root"], request["prefix"] = root, prefix
                 proc.stdin.write(json.dumps(request) + "\n")
                 proc.stdin.flush()
-                deadline = time.monotonic() + self.timeout
+                deadline = time.monotonic() + clamp_timeout(self.timeout)
                 while True:
                     left = deadline - time.monotonic()
                     if left <= 0:
@@ -1415,6 +1437,11 @@ def read_text(path: str) -> Optional[str]:
 
 
 def git(worktree: str, *args: str, timeout: float = 3.0) -> Optional[str]:
+    """stdout of a git command in ``worktree``; None on any failure, and at once (no process)
+    when the calling tool hook's time budget is spent."""
+    timeout = clamp_timeout(timeout)
+    if timeout <= 0:
+        return None
     try:
         out = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True,
                              timeout=timeout)
@@ -1434,21 +1461,167 @@ BUSY_STALE_S = 6 * 3600.0      # a capture window that never closed stops counti
 MAX_WINDOWS = 16               # capture windows kept per worktree (terminal) and for edits
 OWNER_TTL_S = 2.0              # other sessions' kanban workspaces are re-read at most this often
 OWNER_FRESH_S = 1800.0         # status files older than this are not read for them (dead sessions)
-_SNAP_POOL: Optional[ThreadPoolExecutor] = None
+CORE_WORKERS = 4               # named / own worktrees: their own pool, so a burst of wide captures never queues them
+CLEAN_TTL_S = 300.0            # a wide worktree's clean snapshot is trusted this long while HEAD and index are unchanged
+_SNAP_POOLS: Dict[str, ThreadPoolExecutor] = {}
 _SNAP_POOL_LOCK = threading.Lock()
+_CLEAN: Dict[str, Tuple[tuple, str, float]] = {}   # worktree -> (git state signature, HEAD, taken at)
+_CLEAN_LOCK = threading.Lock()
 _WORKTREE_LISTS: Dict[str, Tuple[float, List[str]]] = {}
 _LIVE_ADAPTERS: "weakref.WeakSet[WeftAdapter]" = weakref.WeakSet()
 
 
+def _snap_pool(kind: str) -> ThreadPoolExecutor:
+    with _SNAP_POOL_LOCK:
+        pool = _SNAP_POOLS.get(kind)
+        if pool is None:
+            pool = _SNAP_POOLS[kind] = ThreadPoolExecutor(
+                max_workers=CORE_WORKERS if kind == "core" else SNAPSHOT_WORKERS, thread_name_prefix=f"weft-{kind}")
+        return pool
+
+
 def _pool_map(fn: Callable[[Any], Any], items: List[Any]) -> List[Any]:
     """``map`` over a small shared thread pool (git status of several worktrees at once)."""
-    global _SNAP_POOL
     if len(items) <= 1:
         return [fn(x) for x in items]
-    with _SNAP_POOL_LOCK:
-        if _SNAP_POOL is None:
-            _SNAP_POOL = ThreadPoolExecutor(max_workers=SNAPSHOT_WORKERS, thread_name_prefix="weft-snap")
-    return list(_SNAP_POOL.map(fn, items))
+    return list(_snap_pool("wide").map(fn, items))
+
+
+def _pool_map_until(fn: Callable[[Any], Any], items: List[Any], until: float,
+                    kind: str = "wide") -> List[Tuple[bool, Any]]:
+    """``map`` over the shared pool that never waits past the monotonic deadline ``until``:
+    ``[(done, result)]`` aligned with ``items``. Tasks still queued at the deadline are
+    cancelled and tasks that start past it return at once; one already running keeps going on
+    its own thread (its git calls are clamped to ``until``, so it ends within a moment) but its
+    result is dropped (``done`` False, result = the error, if it raised)."""
+    def run(item: Any) -> Any:
+        with hook_budget(until=until):
+            return fn(item)
+
+    if len(items) <= 1:  # inline: nothing to queue behind
+        out: List[Tuple[bool, Any]] = []
+        for item in items:
+            try:
+                out.append((True, run(item)))
+            except Exception as err:
+                out.append((False, err))
+        return out
+    pool = _snap_pool(kind)
+    futures = [pool.submit(run, item) for item in items]
+    _futures_wait(futures, timeout=max(0.0, until - time.monotonic()))
+    out = []
+    for f in futures:
+        if not f.done():
+            f.cancel()
+            out.append((False, None))
+        elif f.cancelled():
+            out.append((False, None))
+        elif f.exception() is not None:
+            out.append((False, f.exception()))
+        else:
+            out.append((True, f.result()))
+    return out
+
+
+# -- what a worktree's git state is, from stat() and tiny file reads (no git process) -------------
+
+def _gitdir_of(worktree: str) -> Optional[str]:
+    dot = os.path.join(worktree, ".git")
+    try:
+        if os.path.isdir(dot):
+            return dot
+        with open(dot, "r", encoding="utf-8") as f:
+            line = f.readline(4096).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gd = line[len("gitdir:"):].strip()
+    return gd if os.path.isabs(gd) else os.path.normpath(os.path.join(worktree, gd))
+
+
+def _small(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read(1 << 20)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _stat3(path: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def git_state(worktree: str) -> Optional[Tuple[str, tuple]]:
+    """``(HEAD sha, signature)`` of a worktree read from its git files: the signature changes
+    when HEAD, the branch it names or the index changes. None when the layout is not the plain
+    one (unborn branch, reftable...): the caller asks git instead."""
+    gd = _gitdir_of(worktree)
+    head = _small(os.path.join(gd, "HEAD")) if gd else None
+    if not gd or head is None:
+        return None
+    ref_sig: tuple = ()
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        common = gd
+        c = _small(os.path.join(gd, "commondir"))
+        if c and c.strip():
+            common = os.path.normpath(os.path.join(gd, c.strip()))
+        loose = os.path.join(common, ref)
+        sha = (_small(loose) or "").strip()
+        if sha:
+            ref_sig = (_stat3(loose),)
+        else:
+            packed = os.path.join(common, "packed-refs")
+            for line in (_small(packed) or "").splitlines():
+                if line.endswith(" " + ref) and line[:1] not in "#^":
+                    sha = line.split(" ", 1)[0]
+                    ref_sig = (_stat3(packed),)
+                    break
+    else:
+        sha = head.strip()
+    index = _stat3(os.path.join(gd, "index"))
+    if not index or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or ""):
+        return None
+    return sha, (head, sha, ref_sig, index)
+
+
+def head_of(worktree: str) -> Optional[str]:
+    st = git_state(worktree)
+    return st[0] if st else (git(worktree, "rev-parse", "HEAD") or "").strip() or None
+
+
+def merge_in_progress(worktree: str) -> bool:
+    gd = _gitdir_of(worktree)
+    if gd and os.path.isfile(os.path.join(gd, "HEAD")):
+        return os.path.exists(os.path.join(gd, "MERGE_HEAD"))
+    return bool(git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD"))
+
+
+def remember_clean(worktree: str, head: Optional[str]) -> None:
+    """Record that ``worktree`` was just seen clean (git status ran and listed nothing)."""
+    st = git_state(worktree)
+    if not st or st[0] != head:
+        return
+    with _CLEAN_LOCK:
+        if len(_CLEAN) > 2048:
+            _CLEAN.clear()
+        _CLEAN[worktree] = (st[1], st[0], time.monotonic())
+
+
+def known_clean(worktree: str) -> Optional[str]:
+    """HEAD of ``worktree`` when it was seen clean within ``CLEAN_TTL_S`` and neither HEAD nor
+    its index changed since (a few stat() calls instead of ``git status``), else None."""
+    with _CLEAN_LOCK:
+        hit = _CLEAN.get(worktree)
+    if not hit or time.monotonic() - hit[2] > CLEAN_TTL_S:
+        return None
+    st = git_state(worktree)
+    return hit[1] if st and st[1] == hit[0] else None
 
 
 def worktree_list(checkout: str) -> List[str]:
@@ -1584,6 +1757,10 @@ class Pending:
     # terminal: why the worktree is captured: "named" (the call names it), "own" (this session
     # worked there before) or "wide" (an opaque call: every worktree of the repo)
     reach: str = "named"
+    # terminal: set when the worktree was taken as clean without running git status
+    # (``known_clean``): only files whose ctime is at or after this (ns since the epoch) can
+    # be this call's change; the rest were already dirty when the call began
+    since_ns: int = 0
 
 
 class WeftAdapter:
@@ -2026,17 +2203,18 @@ class WeftAdapter:
         name = normalize_tool(tool_name)
         args = args if isinstance(args, dict) else {}
         try:
-            if name in EDIT_TOOLS:
-                return self._pre_edit(name, args, tool_call_id, task_id)
-            if name in WATCH_TOOLS:
-                block = self._pre_terminal(name, args, tool_call_id, task_id)
-                if not block:
-                    self.watch_begin(tool_call_id, str(args.get("command") or args.get("code") or ""))
-                return block
-            if name in COMPLETION_TOOLS:
-                if self.worktrees or self.work_shas:
-                    self.request_land(f"{name}")  # the kanban completion path: never blocks
-                return self._gate_tool(name)
+            with hook_budget(self.cfg.hook_budget_s):  # Hermes fails this hook closed at 30 s
+                if name in EDIT_TOOLS:
+                    return self._pre_edit(name, args, tool_call_id, task_id)
+                if name in WATCH_TOOLS:
+                    block = self._pre_terminal(name, args, tool_call_id, task_id)
+                    if not block:
+                        self.watch_begin(tool_call_id, str(args.get("command") or args.get("code") or ""))
+                    return block
+                if name in COMPLETION_TOOLS:
+                    if self.worktrees or self.work_shas:
+                        self.request_land(f"{name}")  # the kanban completion path: never blocks
+                    return self._gate_tool(name)
         except Exception as err:  # fail open
             self.log(f"pre_tool_call {name} failed open: {err!r}")
         return None
@@ -2199,15 +2377,25 @@ class WeftAdapter:
             self.log(f"[{self.cfg.repo}] {name} call {call_id[:40]} {scan.opaque}: capturing "
                      f"{len(plan)} worktree(s) ({wide} by the opaque-call rule)")
         worktrees = list(plan)
+        call_ns = time.time_ns() - 250_000_000  # (a little slack for the clock a file's ctime comes from)
 
         def take(wt: str) -> Pending:
             part = Pending("terminal", name, call_id, worktree=wt, integration=integration, reach=plan[wt])
-            part.head = (git(wt, "rev-parse", "HEAD") or "").strip() or None
+            if not integration and plan[wt] == "wide":
+                head = known_clean(wt)
+                if head:  # idle since its last clean snapshot: a stat, not a git status
+                    part.head, part.since_ns = head, call_ns
+                    return part
+            part.head = head_of(wt)
             if not integration:
                 part.snapshot = dirty_snapshot(wt)
+                if plan[wt] == "wide" and part.snapshot.ok and not part.snapshot.sigs:
+                    remember_clean(wt, part.head)
             return part
 
-        parts = _pool_map(take, worktrees)
+        parts = self._capture(take, worktrees, plan, name, call_id)
+        if not parts:
+            return None
         writes = self._head_writes(name, args, base, plan)
         if writes:
             self._call_writes[call_id] = writes
@@ -2222,6 +2410,44 @@ class WeftAdapter:
         with self.lock:
             self.pending[pend.call_id] = pend
         return None
+
+    def _wide_deadline(self, started: float) -> float:
+        """Monotonic time by which a call's wide (opaque-call rule) work must end: the capture
+        budget, but never more than this adapter's fair share of what is left of the hook's."""
+        budget = max(0.2, float(self.cfg.capture_budget_s))
+        left = hook_left()
+        if left is not None:  # keep ~1 s of the hook for what follows the capture
+            budget = min(budget, max(0.2, (left - 1.0) / hook_share()))
+        return started + budget
+
+    def _capture(self, take: Callable[[str], Pending], worktrees: List[str], plan: Dict[str, str],
+                 name: str, call_id: str) -> List[Pending]:
+        """``take`` every worktree of ``plan`` before the call, in a bounded time. ``named`` and
+        ``own`` worktrees come first (all of them kept: a git call that outlives the hook's
+        budget leaves a part whose snapshot is marked failed). ``wide`` ones are best effort
+        until ``capture_budget_s``: what is not captured by then is dropped from the plan, so
+        ``post_tool_call`` does not diff it, and logged once."""
+        started = time.monotonic()
+        hook_until = hook_deadline() or started + max(1.0, float(self.cfg.hook_budget_s))
+        parts: List[Pending] = []
+        core = [wt for wt in worktrees if plan[wt] != "wide"]
+        for wt, (done, res) in zip(core, _pool_map_until(take, core, hook_until, "core")):
+            if done:
+                parts.append(res)
+                continue
+            self.log(f"[{self.cfg.repo}] {name} call {call_id[:40]}: capture of {wt} did not finish in time"
+                     + (f" ({res!r})" if res else ""))
+            parts.append(Pending("terminal", name, call_id, worktree=wt, reach=plan[wt],
+                                 snapshot=Snap(ok=False)))
+        wide = [wt for wt in worktrees if plan[wt] == "wide"]
+        if wide:
+            results = _pool_map_until(take, wide, min(hook_until, self._wide_deadline(started)))
+            kept = [res for done, res in results if done]
+            parts += kept
+            if len(kept) < len(wide):
+                self.log(f"[{self.cfg.repo}] wide capture cut: captured {len(kept)} of {len(wide)} in "
+                         f"{time.monotonic() - started:.1f}s")
+        return parts
 
     def _head_writes(self, name: str, args: dict, base: str, plan: Dict[str, str]) -> List[str]:
         """The call's worktrees (``named`` or ``own``) it runs a HEAD-moving git command in, by
@@ -2525,6 +2751,10 @@ class WeftAdapter:
 
     def post_tool_call(self, tool_name: str = "", args: Optional[dict] = None, tool_call_id: str = "",
                        **_: Any) -> None:
+        with hook_budget(self.cfg.hook_budget_s):  # the hook is bounded like pre_tool_call
+            self._post_tool_call(tool_name, args, tool_call_id)
+
+    def _post_tool_call(self, tool_name: str, args: Optional[dict], tool_call_id: str) -> None:
         name = normalize_tool(tool_name)
         with self.lock:
             pend = self.pending.pop(tool_call_id, None) if tool_call_id else None
@@ -2577,22 +2807,62 @@ class WeftAdapter:
         self.last_drain = time.monotonic()
 
     def _post_terminal_all(self, parts: List[Pending]) -> None:
+        """Diff every worktree captured before the call, in a bounded time (see ``_capture``):
+        ``named`` / ``own`` first and always, ``wide`` ones until ``capture_budget_s``."""
         self._close_window(parts[0].call_id)  # before the post-call snapshots: see self.activity
-        afters = _pool_map(lambda p: None if p.integration else dirty_snapshot(p.worktree or "", texts=False),
-                           parts)
-        for part, after in zip(parts, afters):
+        started = time.monotonic()
+        hook_until = hook_deadline() or started + max(1.0, float(self.cfg.hook_budget_s))
+
+        def probe(p: Pending) -> Tuple[Optional[Snap], Optional[str], bool]:
+            wt = p.worktree or ""
+            if p.integration:
+                return None, head_of(wt), True
+            after, head = dirty_snapshot(wt, texts=False), head_of(wt)
+            if p.reach == "wide" and after.ok and not after.sigs:
+                remember_clean(wt, head)  # (git status may have rewritten the index just now)
+            return after, head, merge_in_progress(wt)
+
+        core = [p for p in parts if p.reach != "wide"]
+        wide = [p for p in parts if p.reach == "wide"]
+        probes: Dict[int, Tuple[Optional[Snap], Optional[str], bool]] = {}
+        for p, (done, res) in zip(core, _pool_map_until(probe, core, hook_until, "core")):
+            if done:
+                probes[id(p)] = res
+        if wide:
+            results = _pool_map_until(probe, wide, min(hook_until, self._wide_deadline(started)))
+            for p, (done, res) in zip(wide, results):
+                if done:
+                    probes[id(p)] = res
+            if sum(id(p) in probes for p in wide) < len(wide):
+                self.log(f"[{self.cfg.repo}] wide diff cut: diffed {sum(id(p) in probes for p in wide)} of "
+                         f"{len(wide)} in {time.monotonic() - started:.1f}s; the rest are not diffed")
+        for part in parts:
+            if id(part) not in probes:
+                if part.reach != "wide":
+                    self.log(f"[{self.cfg.repo}] {part.tool}: diff of {part.worktree} did not finish in time")
+                continue
+            after, head, integrating = probes[id(part)]
             try:
-                self._post_terminal(part, after)
+                self._post_terminal(part, after, head=head, integrating=integrating)
             except Exception as err:
                 self.log(f"[{self.cfg.repo}] terminal capture of {part.worktree} failed: {err!r}")
 
-    def _post_terminal(self, pend: Pending, after: Optional[Snap] = None) -> None:
+    def _post_terminal(self, pend: Pending, after: Optional[Snap] = None, head: Optional[str] = None,
+                       integrating: Optional[bool] = None) -> None:
         worktree = pend.worktree or ""
         prefix = self.scope.prefix_for(worktree)
-        head = (git(worktree, "rev-parse", "HEAD") or "").strip() or None
-        integrating = pend.integration or bool(git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD"))
+        if head is None:
+            head = head_of(worktree)
+        if integrating is None:
+            integrating = pend.integration or merge_in_progress(worktree)
+        integrating = integrating or pend.integration
         if after is None and not integrating:
             after = dirty_snapshot(worktree, texts=False)
+        if pend.since_ns and after is not None and after.ok:
+            # taken as clean without git status: a file last changed before the call began was
+            # dirty already (someone else's), not this call's
+            after = Snap(sigs={rel: v for rel, v in after.sigs.items()
+                               if v[1] is None or v[1][0] >= pend.since_ns}, texts=after.texts, ok=True)
         before = pend.snapshot
         changes: List[Tuple[Target, Optional[str], Optional[str]]] = []
         if not integrating and after is not None and before.ok and after.ok:
@@ -3191,6 +3461,11 @@ class WeftRouter:
         return self.adapter_for(hit[1], self.session_key(kw or {})) if hit else None
 
     def pre_tool_call(self, tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> Optional[dict]:
+        # One budget for the whole hook call, whatever number of repos it fans out to.
+        with hook_budget(self.cfg.hook_budget_s):
+            return self._pre_tool_call(tool_name, args, **kw)
+
+    def _pre_tool_call(self, tool_name: str, args: Optional[dict], **kw: Any) -> Optional[dict]:
         name = normalize_tool(tool_name)
         args = args if isinstance(args, dict) else {}
         try:
@@ -3208,7 +3483,8 @@ class WeftRouter:
             self.log(f"route {name} failed open: {err!r}")
             return None
         for i, adapter in enumerate(targets):
-            block = adapter.pre_tool_call(tool_name=tool_name, args=args, **kw)
+            with hook_budget(share=len(targets) - i):  # each adapter's slice of the wide-capture time
+                block = adapter.pre_tool_call(tool_name=tool_name, args=args, **kw)
             if block:
                 for earlier in targets[:i]:  # the call will not run: drop their snapshots
                     earlier.abandon(str(kw.get("tool_call_id") or ""))
@@ -3224,9 +3500,12 @@ class WeftRouter:
 
     def post_tool_call(self, **kw: Any) -> None:
         now = self._clock()
-        for adapter in self._live(self.session_key(kw)):
-            adapter.last_used = now  # a long tool call counts as use: idle starts when it ends
-            adapter.post_tool_call(**kw)
+        live = self._live(self.session_key(kw))
+        with hook_budget(self.cfg.hook_budget_s):
+            for i, adapter in enumerate(live):
+                adapter.last_used = now  # a long tool call counts as use: idle starts when it ends
+                with hook_budget(share=len(live) - i):
+                    adapter.post_tool_call(**kw)
 
     def session_started(self, session_id: Any = "", **kw: Any) -> None:
         """A Hermes session began: open this session's Weft session for its checkout *now* (off the

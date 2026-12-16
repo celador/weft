@@ -236,8 +236,21 @@ def post_land(gw: Gateway, change: str, sha: str, retries: int = 3,
 
 # ---------------------------------------------------------------------------- git
 
+def _no_clamp(timeout: float) -> float:
+    return timeout
+
+
+# The Hermes adapter points this at ``wcp.clamp_timeout`` so a git call made inside a tool hook
+# never outlives the hook's time budget (land.py itself stays stdlib-only and import-free).
+TIMEOUT_CLAMP: Callable[[float], float] = _no_clamp
+
+
 def git(repo_dir: Any, *args: str, timeout: float = 10.0) -> Optional[str]:
-    """stdout of a git command, None on any failure (never raises)."""
+    """stdout of a git command, None on any failure (never raises; None at once when the
+    calling hook's time budget is spent)."""
+    timeout = TIMEOUT_CLAMP(timeout)
+    if timeout <= 0:
+        return None
     try:
         out = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, text=True, timeout=timeout)
         return out.stdout if out.returncode == 0 else None
@@ -280,9 +293,12 @@ def trunk_tips(git_dir: Any, branch: Optional[str]) -> Dict[str, str]:
 
 
 def is_ancestor(git_dir: Any, sha: str, tip: str) -> bool:
+    timeout = TIMEOUT_CLAMP(10.0)
+    if timeout <= 0:
+        return False
     try:
         return subprocess.run(["git", "-C", str(git_dir), "merge-base", "--is-ancestor", sha, tip],
-                              capture_output=True, timeout=10).returncode == 0
+                              capture_output=True, timeout=timeout).returncode == 0
     except Exception:
         return False
 

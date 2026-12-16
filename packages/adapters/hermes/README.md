@@ -137,6 +137,19 @@ writes are still this session's wherever they land. Measured cost of the wide ca
 the call. What stays out of reach: a program that writes into a repo the conversation never
 touched without naming its folder (for example a script that builds the path from data).
 
+**Time budget (0.4.3).** Hermes fails `pre_tool_call` closed after 30 s and then rejects every tool
+call of every session for a minute, so the adapter never works on a hook for long. `named` and
+`own` worktrees are always captured, first, on their own thread pool. `wide` ones are best effort
+within `capture_budget_s` (plugin setting, default 8 s, 0.5-20): worktrees not captured by then are
+dropped from the call's plan (not diffed after it either) and the log says `wide capture cut:
+captured X of Y in Zs` (`wide diff cut: ...` after the call). Every git and gateway wait on a hook
+is clamped to 10 s in total (`hook_budget_s`); a clamped gateway call is not counted against the
+circuit breaker. A wide worktree seen clean within the last 5 minutes whose HEAD and index did not
+change is taken as clean with a few `stat()` calls instead of `git status`; the after-call diff
+always runs `git status`, and a file whose ctime predates the call is never reported as the call's
+change. Cost of the cut: an edit an opaque call makes in a worktree that was cut goes unreported (the
+same as for a worktree the adapter never knew).
+
 Kanban worktrees join the Claude Code adapter: on `on_kanban_worker_spawned` the plugin checks
 whether the worker's workspace is a linked git worktree of a checkout with `.weft/claude.json`
 and, if so, runs that checkout's adapter (`.weft/bin/weft install --dir <worktree> --task

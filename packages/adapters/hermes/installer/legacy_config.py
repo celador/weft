@@ -81,6 +81,7 @@ def load(path=None, profile=None):
         breaker_cooldown=float(raw.get("breaker_cooldown_s", 300.0)),
         trunks={str(k): str(v) for k, v in (raw.get("trunks") or {}).items()},
         auto_land=raw.get("auto_land", True) is not False,
+        capture_budget_s=min(max(float(raw.get("capture_budget_s", 8.0)), 0.5), 20.0),
     )
     cfg.mode = cfg.mode_for(repo) if repo else cfg.default_mode
     return cfg

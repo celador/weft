@@ -7,12 +7,13 @@ Every call has a short timeout because Hermes bounds ``pre_tool_call`` hooks and
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 PROTOCOL = "wcp/0.1"
 WCP_VERSION = "0.1"
@@ -27,6 +28,60 @@ class WcpError(Exception):
         self.message = message
         self.status = status
         self.details = details or {}
+
+
+# ---------------------------------------------------------------------------- hook budget
+# Hermes fails a ``pre_tool_call`` hook CLOSED when it runs past 30 s (and then suppresses the
+# callback for a minute: every tool call of every session returns an error). The adapter
+# therefore gives each hook call a wall-clock budget; every git / network wait on the hook's
+# thread (and on the pool workers it hands work to) is clamped to what is left of it, and
+# gives up (fails open) once it is spent.
+
+_HOOK = threading.local()
+
+
+def hook_deadline() -> Optional[float]:
+    """The monotonic deadline of the hook call this thread is serving (None: not in a hook)."""
+    return getattr(_HOOK, "deadline", None)
+
+
+def hook_left() -> Optional[float]:
+    """Seconds left of this thread's hook budget (None: no budget; may be <= 0)."""
+    d = hook_deadline()
+    return None if d is None else d - time.monotonic()
+
+
+def hook_expired() -> bool:
+    left = hook_left()
+    return left is not None and left <= 0
+
+
+def hook_share() -> int:
+    """How many adapters the current hook call is still to serve, this one included."""
+    return max(1, int(getattr(_HOOK, "share", 1) or 1))
+
+
+@contextlib.contextmanager
+def hook_budget(seconds: Optional[float] = None, until: Optional[float] = None,
+                share: Optional[int] = None) -> Iterator[None]:
+    """Bound this thread's git / network waits: ``seconds`` from now or until the monotonic
+    ``until``. Nested budgets only ever tighten (the earliest deadline wins)."""
+    old_deadline, old_share = hook_deadline(), getattr(_HOOK, "share", None)
+    new = until if until is not None else (time.monotonic() + seconds if seconds is not None else None)
+    if new is not None and (old_deadline is None or new < old_deadline):
+        _HOOK.deadline = new
+    if share is not None:
+        _HOOK.share = share
+    try:
+        yield
+    finally:
+        _HOOK.deadline, _HOOK.share = old_deadline, old_share
+
+
+def clamp_timeout(timeout: float) -> float:
+    """``timeout`` limited to the hook budget left; <= 0 means the budget is spent."""
+    left = hook_left()
+    return timeout if left is None else min(timeout, left)
 
 
 class CircuitBreaker:
@@ -102,10 +157,14 @@ class WcpClient:
 
     def _request(self, method: str, path: str, body: Any = None,
                  headers: Optional[Dict[str, str]] = None) -> Any:
+        if hook_expired():  # before the breaker: a spent budget must not use up its trial call
+            raise WcpError("budget", "hook time budget spent")
         self.breaker.before()
         try:
             out = self._send(method, path, body, headers)
         except WcpError as err:
+            if err.code == "budget":
+                raise  # our own deadline, not the gateway's health: the breaker learns nothing
             if err.code == "transport" or err.status >= 500:
                 self.breaker.failure()
             else:
@@ -125,8 +184,10 @@ class WcpClient:
             req.add_header("Content-Type", "application/json")
         for key, value in (headers or {}).items():
             req.add_header(key, value)
+        timeout = max(0.05, clamp_timeout(self.timeout))
+        clamped = timeout < self.timeout
         try:
-            with urllib.request.build_opener(NoRedirect()).open(req, timeout=self.timeout) as resp:
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
                 raw = resp.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as err:
@@ -142,6 +203,8 @@ class WcpClient:
                                e.get("details") if isinstance(e.get("details"), dict) else None)
             raise WcpError("http", f"HTTP {err.code}", err.code)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
+            if clamped and (hook_left() or 0) < 0.1:  # we cut it short: not evidence the gateway is down
+                raise WcpError("budget", "hook time budget spent")
             raise WcpError("transport", str(err))
 
     def _session_path(self, session: str, suffix: str = "") -> str:

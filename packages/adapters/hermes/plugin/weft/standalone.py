@@ -57,6 +57,7 @@ class Settings:
     agent: str = ""
     trusted_gateways: List[str] = field(default_factory=list)
     analyzer: str = ""
+    capture_budget_s: float = 8.0
 
     @staticmethod
     def read(get: Callable[[str, Any], Any]) -> "Settings":
@@ -70,13 +71,21 @@ class Settings:
                 v = [x for x in re.split(r"[,\n]", v)]
             return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, (list, tuple)) else []
 
+        def seconds(key: str, default: float, low: float, high: float) -> float:
+            v = get(key, default)
+            try:
+                v = float(v) if not isinstance(v, bool) and v not in ("", None) else default
+            except (TypeError, ValueError):
+                v = default
+            return min(max(v, low), high) if v == v else default
+
         mode = text("mode").lower()
         enabled = get("enabled", True)
         return Settings(
             enabled=enabled is not False, mode=mode if mode in ("advise", "enforce") else "advise",
             project_dirs=items("project_dirs"), gateway_url=norm_url(text("gateway_url")),
             repo=text("repo"), agent=text("agent"), trusted_gateways=items("trusted_gateways"),
-            analyzer=text("analyzer"))
+            analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0))
 
 
 def _read_text(path: str, limit: int = 8192) -> Optional[str]:
