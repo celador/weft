@@ -27,6 +27,12 @@ from weft.wcp import WcpError  # noqa: E402
 
 BUNDLE = PKG / "dist" / "analyze.mjs"
 
+# Hermetic against a host that is itself a Weft-launched worker (e.g. the cloud runner pool sets
+# WEFT_HERMES_TASK to its own card): the adapter lets these pin the task/change, which would
+# override the ids the tests set up. Tests that need them set them explicitly.
+for _k in ("WEFT_HERMES_TASK", "WEFT_HERMES_TASK_TITLE", "WEFT_HERMES_CHANGE", "WEFT_HERMES_MODE"):
+    os.environ.pop(_k, None)
+
 
 def node_bin() -> str:
     for c in ("/opt/homebrew/opt/node@24/bin/node", shutil.which("node") or ""):
