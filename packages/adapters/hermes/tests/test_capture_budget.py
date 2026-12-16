@@ -348,7 +348,7 @@ class CleanCacheTests(BudgetCase):
         calls = self.snapshot_stub(lambda wt: False)
         self.pre()
         self.post()
-        git(self.idle[0], "commit", "-q", "--allow-empty", "-m", "move HEAD")
+        git(self.idle[0], "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "move HEAD")
         (self.idle[1] / "src" / "b.md").write_text("b\n")
         git(self.idle[1], "add", "b.md" if False else "src/b.md")
         calls.clear()
