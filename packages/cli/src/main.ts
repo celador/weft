@@ -15,6 +15,7 @@
 //   weft uninstall [--space] remove Weft from this repo's checkouts (--space also erases the space)
 //   weft deploy [--name N] [--domain HOST]   your own gateway on your Cloudflare account
 //   weft local stop          stop the local gateway
+//   weft prune [--days N] [--dry-run]   trim the local gateway's trace store (spans + logs): keep N days (default 7) and 2 GB, give the disk back
 //   weft use hosted|local|URL   choose the default gateway
 //   weft usage                  the hosted space's plan (Free or Weft Pro with its seats) and events this month
 //   weft upgrade [--seats N] [--year]   Weft Pro, per user (Stripe Checkout); `weft billing` manages it (Stripe portal)
@@ -59,6 +60,8 @@ import {
 } from "./gateways";
 import { billing as billingPage, upgrade as upgradePage, usage as showUsage } from "./billing";
 import { login, logout, whoami } from "./login";
+import { janitor } from "./janitor";
+import { prune as pruneCmd, storeLine } from "./prune";
 import { license as licenseCmd, licenseHint } from "./license";
 import { ask, c, configDir, git, info, mainCheckout, ok, openUrl, readJson, readSecret, slug, tilde, tryGit, VERSION, warn, WeftError, worktrees, writeJson } from "./util";
 
@@ -87,13 +90,16 @@ type Opts = {
   change?: string;
   pr: boolean;
   json: boolean;
+  /** `weft prune`: keep this many days (0 = forever); count only. */
+  days?: number;
+  dryRun: boolean;
   positional: string[];
 };
 
 export function parseArgs(argv: string[]): { cmd: string; o: Opts } {
-  const o: Opts = { local: false, hosted: false, yes: false, open: true, space: false, all: false, year: false, pr: false, json: false, positional: [] };
+  const o: Opts = { local: false, hosted: false, yes: false, open: true, space: false, all: false, year: false, pr: false, json: false, dryRun: false, positional: [] };
   let cmd = "init";
-  const known = new Set(["init", "demo", "add", "status", "pair", "viewers", "feed", "open", "watch", "uninstall", "deploy", "local", "use", "usage", "upgrade", "billing", "invite", "members", "login", "logout", "whoami", "license", "deps", "help", "version"]);
+  const known = new Set(["init", "demo", "add", "status", "pair", "viewers", "feed", "open", "watch", "uninstall", "deploy", "local", "use", "usage", "upgrade", "billing", "invite", "members", "login", "logout", "whoami", "license", "deps", "prune", "janitor", "help", "version"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     const val = () => {
@@ -126,6 +132,11 @@ export function parseArgs(argv: string[]): { cmd: string; o: Opts } {
     else if (a === "--change") o.change = val();
     else if (a === "--pr") o.pr = true;
     else if (a === "--json") o.json = true;
+    else if (a === "--days") {
+      const n = Number(val());
+      if (!Number.isFinite(n) || n < 0) throw new WeftError("--days needs a number >= 0", "0 keeps everything; the default is 7");
+      o.days = n;
+    } else if (a === "--dry-run") o.dryRun = true;
     else if (a === "-h" || a === "--help") cmd = "help";
     else if (a === "-v" || a === "--version") cmd = "version";
     else if (a.startsWith("-")) throw new WeftError(`unknown option ${a}`, "Run `npx @celador/weft help`.");
@@ -181,6 +192,10 @@ ${c.bold("npx @celador/weft")}            in a git repo: a gateway on this machi
                               your own gateway on your Cloudflare account (wrangler login)
   use local|hosted|URL        choose the default gateway (local unless you chose otherwise)
   local stop                  stop the local gateway
+  prune [--days N] [--dry-run]  trim the trace store of this machine's gateway (wrangler's spans + logs; it grew to 20 GB):
+                              keep N days (default 7, 0 = all) and at most 2 GB, then give the disk back. A janitor next to the
+                              gateway does the same by itself on start and every 6 hours. Settings: traceRetentionDays /
+                              traceMaxMb in ~/.config/weft/cli.json, or WEFT_TRACE_RETENTION_DAYS / WEFT_TRACE_MAX_MB
   usage                       your hosted space's plan (Free, or Weft Pro and its seats) and events this month
   upgrade [--seats N] [--year]
                               Weft Pro for the hosted space, per user, monthly or yearly (Stripe Checkout)
@@ -634,6 +649,8 @@ async function status(o: Opts): Promise<void> {
     }
     console.log(`${c.bold("gateway")}  ${hp.url} ${up ? c.green("up") : c.red("unreachable")} ${c.dim(`(Hermes adapter, ${tilde(hp.config)})`)}`);
     console.log(`${c.bold("repo")}     ${hp.repo} ${c.dim(`(project ${tilde(hp.project)})`)}`);
+    const hs = await storeLine(hp.url);
+    if (hs) console.log(hs);
     const tok = process.env.WEFT_TOKEN?.trim() || sharedHumanToken(hp.url);
     console.log(`${c.bold("token")}    ${tok ? `human ${c.dim(`(${process.env.WEFT_TOKEN?.trim() ? "WEFT_TOKEN" : tilde(join(configDir(), HUMAN_TOKEN_FILE))})`)}` : c.red("none")}`);
     if (tok && up) {
@@ -661,6 +678,8 @@ async function status(o: Opts): Promise<void> {
   console.log(`${c.bold("gateway")}  ${ptr.url} ${up ? c.green("up") : c.red("unreachable")} ${c.dim(`(${kindOf(ptr.url)})`)}`);
   console.log(`${c.bold("space")}    ${ptr.space}${ptr.role === "member" ? ` ${c.dim(`(joined as ${ptr.handle ?? "a member"}: your own key; the owner can remove it)`)}` : ""}`);
   console.log(`${c.bold("repo")}     ${ptr.name} ${c.dim(`(${ptr.repo})`)}`);
+  const ss = await storeLine(ptr.url);
+  if (ss) console.log(ss);
   console.log(c.bold("checkouts"));
   for (const w of worktrees(main)) {
     const m = readJson<{ agent?: string; harnesses?: string[] }>(join(w.path, ".weft", "space.json"), {});
@@ -1165,6 +1184,12 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`\nNext: run ${c.bold("npx @celador/weft")} in a repo; it now uses ${url}. Back to this machine: npx @celador/weft use local`);
       return 0;
     }
+    case "prune":
+      await pruneCmd({ ...(o.days !== undefined ? { days: o.days } : {}), dryRun: o.dryRun });
+      return 0;
+    case "janitor": // internal: started by the local gateway (janitor.ts)
+      await janitor(o.dir ?? join(configDir(), "local"));
+      return 0;
     case "local":
       if (o.positional[0] === "stop") {
         console.log((await stopLocal()) ? "local gateway stopped" : "no local gateway was running");

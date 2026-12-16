@@ -373,6 +373,31 @@ leaves the machine. Stop it with `npx @celador/weft local stop`; the next run st
 again with the same state. `--local` is still accepted and means the same as no flag.
 `npx @celador/weft use local` switches a machine that used hosted back.
 
+### What the local gateway keeps, and for how long
+
+Two things grow in `~/.config/weft/local`:
+
+- **`state/v3/do/…`**: the event log and its journal (Weft's record; immutable, never trimmed).
+- **`state/v3/observability/…/*.sqlite`**: `wrangler dev`'s own **trace store** (tables `spans`, `logs`). Every
+  request is recorded there, ~150 spans per Weft request (each Durable Object SQL statement's text, its timing, the
+  request URL; bind values and diffs are not recorded, only their count). Weft never reads it and wrangler never
+  trims it: on a busy machine it reached ~20 GB.
+
+Defences, in order: (1) a gateway started by Weft does not record traces (`X_LOCAL_OBSERVABILITY=false`; set
+`WEFT_LOCAL_TRACES=1` to get them back); (2) whatever the file holds is kept for **7 days** and **2 GB**: a small
+janitor process next to the gateway prunes shortly after start and every 6 hours, in batches of 200 rows with a
+pause between them, so the gateway's own writes are never held up; (3) the freed pages are returned to the disk (one
+VACUUM the first time, which pauses the gateway's trace writes for the length of the rewrite; incremental vacuum
+after that). `gateway.log` and wrangler's per-run logs are trimmed alongside.
+
+`npx @celador/weft prune [--days N] [--dry-run]` runs the same pass now, gateway running or not.
+`npx @celador/weft status` shows the store size, the settings and whether the janitor is on. Settings:
+`traceRetentionDays` / `traceMaxMb` in `~/.config/weft/cli.json`, or `WEFT_TRACE_RETENTION_DAYS` /
+`WEFT_TRACE_MAX_MB` (0 = keep forever / no cap), `WEFT_TRACE_PRUNE_HOURS` (default 6), `WEFT_JANITOR=0` to turn the
+janitor off. A gateway started by an older Weft keeps recording until it is restarted
+(`npx @celador/weft local stop`, then any `weft` command); the first `weft` command after updating starts its janitor.
+Shorter retention is the safe direction: the trace store holds request URLs (repo and space names) and SQL text, never diffs.
+
 ## Your own Cloudflare account
 
 ```sh

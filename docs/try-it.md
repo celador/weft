@@ -115,6 +115,7 @@ The per-harness config files are in [packages/mcp/README.md](../packages/mcp/REA
 | Command | What it does |
 |---|---|
 | `npx @celador/weft status` | gateway, space, checkouts, recent events, the feed address and a pairing code |
+| `npx @celador/weft prune [--days N] [--dry-run]` | trim the local gateway's trace store (spans + logs): keep N days (default 7) and 2 GB, give the disk back |
 | `npx @celador/weft pair` | a one-time code to pair another browser or phone with the live feed |
 | `npx @celador/weft viewers [revoke <id>\|--all]` | list the paired devices (label, created, last seen); unpair one or all |
 | `npx @celador/weft feed` | the live feed in your terminal |

@@ -39,6 +39,7 @@ Website: <https://weft.mx> · Source: <https://github.com/celador/weft>
 | `npx @celador/weft demo [dir]` | no repo handy: a two-file sample repo (`./weft-demo` + a second checkout), set up, with the two prompts that make the agents collide |
 | `npx @celador/weft add [name]` | one more worktree for another parallel agent |
 | `npx @celador/weft status` | gateway, space, checkouts, recent events, feed address + a pairing code |
+| `npx @celador/weft prune [--days N] [--dry-run]` | trim the local gateway's trace store (wrangler's spans + logs): keep N days (default 7) and 2 GB, give the disk back; a janitor does it by itself every 6 h |
 | `npx @celador/weft pair` | a one-time code (10 minutes, single use) to pair another browser or phone with the live feed |
 | `npx @celador/weft viewers` | the paired devices: label, when paired, last seen |
 | `npx @celador/weft viewers revoke <id>` / `--all` | unpair one device, or all of them (takes effect at once) |

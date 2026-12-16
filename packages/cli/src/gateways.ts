@@ -14,6 +14,9 @@ import { createServer as createNetServer } from "node:net";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { Api, statusOf } from "./api";
 import { packageDist } from "./adapters";
+import { ensureJanitor } from "./janitor";
+import { trimLogs } from "./logs";
+import { traceSettings, type TraceConfig } from "./traceStore";
 import { c, configDir, info, ok, readJson, readSecret, VERSION, WeftError, which, writeJson, writeSecret } from "./util";
 
 export const HOSTED_URL = "https://weft-hosted.elier.ai";
@@ -26,7 +29,15 @@ export type GatewayState = { kind: "hosted" | "local" | "own"; space?: string; o
  * space per gateway): joining a teammate's space never replaces this machine's own space on the same gateway.
  */
 export type JoinedSpace = { url: string; key: string; handle: string; member: string; joined_at: string; viewer?: string; viewerId?: string };
-export type CliState = { default?: string; gateways: Record<string, GatewayState>; spaces?: Record<string, JoinedSpace> };
+export type CliState = {
+  default?: string;
+  gateways: Record<string, GatewayState>;
+  spaces?: Record<string, JoinedSpace>;
+  /** Days of spans and logs the local gateway's trace store keeps (default 7; 0 = forever). $WEFT_TRACE_RETENTION_DAYS overrides. */
+  traceRetentionDays?: number;
+  /** Size cap of that store in MB (default 2048; 0 = no cap). $WEFT_TRACE_MAX_MB overrides. */
+  traceMaxMb?: number;
+} & TraceConfig;
 
 const statePath = (env = process.env) => join(configDir(env), "cli.json");
 
@@ -419,7 +430,10 @@ export async function startLocal(want?: number): Promise<{ url: string; admin: s
   let admin = readSecret(join(dir, "admin-token"));
   const last = Number(readSecret(join(dir, "port"))) || undefined;
   let port = want ?? last ?? LOCAL_PORT;
-  if (admin && (await healthy(`http://127.0.0.1:${port}`))) return { url: `http://127.0.0.1:${port}`, admin };
+  if (admin && (await healthy(`http://127.0.0.1:${port}`))) {
+    ensureJanitor(dir); // a gateway started by an older Weft has none
+    return { url: `http://127.0.0.1:${port}`, admin };
+  }
   if (!want) for (let i = 0; i < 20 && !(await portFree(port)); i++) port = LOCAL_PORT + 1 + i;
   else if (!(await portFree(port))) throw new WeftError(`port ${port} is in use by another program`, "Pick another: npx @celador/weft --local --url http://127.0.0.1:<port>");
   const url = `http://127.0.0.1:${port}`;
@@ -430,15 +444,24 @@ export async function startLocal(want?: number): Promise<{ url: string; admin: s
   // so the state and the log live next to it, not inside it.
   const project = join(dir, "worker");
   writeWorkerProject(project, { name: "weft-local", vars: { WEFT_SIGNUPS: "admin" } });
+  // The gateway is down: trim the log files it left (the janitor keeps the trace store itself in bounds from here on).
+  try {
+    trimLogs(dir, traceSettings(process.env, loadState()).days);
+  } catch {
+    /* housekeeping never stops a start */
+  }
   writeFileSync(join(project, ".dev.vars"), `WEFT_ADMIN_TOKEN=${admin}\n`, { mode: 0o600 });
   const { cmd, pre } = wranglerCmd();
   const log = openSync(join(dir, "gateway.log"), "a");
   info(`starting the local gateway on ${url} ${c.dim("(first start takes ~10 s)")}`);
-  const child = spawn(cmd, [...pre, "dev", "--config", join(project, "wrangler.json"), "--ip", "127.0.0.1", "--port", String(port), "--persist-to", join(dir, "state"), "--show-interactive-dev-session=false"], {
+  // wrangler dev records every request as spans + logs in a trace store that grew to ~20 GB and that Weft never reads:
+  // off unless asked for (WEFT_LOCAL_TRACES=1). `--log-level warn`: its per-request lines were the other thing that grew
+  // without bound (gateway.log); wrangler's per-run logs go into the local dir, where they are pruned.
+  const child = spawn(cmd, [...pre, "dev", "--config", join(project, "wrangler.json"), "--ip", "127.0.0.1", "--port", String(port), "--persist-to", join(dir, "state"), "--log-level", "warn", "--show-interactive-dev-session=false"], {
     cwd: project,
     detached: true,
     stdio: ["ignore", log, log],
-    env: { ...nodeEnv(), CLOUDFLARE_API_TOKEN: "" },
+    env: { ...nodeEnv(), CLOUDFLARE_API_TOKEN: "", WRANGLER_LOG_PATH: join(dir, "wrangler-logs"), ...(process.env.WEFT_LOCAL_TRACES === "1" || process.env.X_LOCAL_OBSERVABILITY ? {} : { X_LOCAL_OBSERVABILITY: "false" }) },
   });
   child.unref();
   writeFileSync(join(dir, "gateway.pid"), String(child.pid));
@@ -446,6 +469,7 @@ export async function startLocal(want?: number): Promise<{ url: string; admin: s
   while (Date.now() < end) {
     if (await healthy(url)) {
       ok(`local gateway running ${c.dim(`(pid ${child.pid}; logs ${join(dir, "gateway.log")}; stop: npx @celador/weft local stop)`)}`);
+      ensureJanitor(dir);
       return { url, admin };
     }
     if (child.exitCode !== null) break;
