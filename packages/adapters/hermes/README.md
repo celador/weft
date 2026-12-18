@@ -8,6 +8,12 @@ own multi-profile build. It is not the catalog setup path. Its config reader,
 is set or `scripts/install.py` made the copy (`INSTALLED.json`), so a git install pinned to a
 commit (Irios Cloud) runs the same adapter-config mode without this installer.
 
+**Pinned installs (Irios Cloud).** `scripts/build-plugin-dist` (repo root) commits the complete
+tree (plugin files + `analyze.mjs` + `grammars/` + `SOURCE`) to the `hermes-plugin-dist` branch,
+one commit per build, at the same subdirectory. Pin that commit:
+`hermes plugins install https://github.com/celador/weft#packages/adapters/hermes/plugin/weft --ref <dist commit>`,
+then set `WEFT_HERMES_CONFIG` for the gateway. Built files never go to main.
+
 WCP v0.1 adapter for [Hermes Agent](https://hermes-agent.nousresearch.com/docs): a Python plugin
 that puts Hermes' tool calls on the Weft log and Weft's diagnostics back into the agent's run.
 It is how Weft's own build (Hermes kanban workers on the `weft` board) is coordinated by Weft, and

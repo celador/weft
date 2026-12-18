@@ -124,8 +124,10 @@ Peers shown by the pane/tools are Hermes processes visible on this host, not a g
   `WEFT_HERMES_URL`, `WEFT_HERMES_TOKEN`, `WEFT_HERMES_AGENT`, `WEFT_HERMES_REPO`, `WEFT_HERMES_MODE`,
   `WEFT_HERMES_CACHE`; it may also post lands to that gateway (`auto_land`, on by default in this
   mode). A catalog install with neither marker never imports it and keeps the credential rules
-  above. The analyzer bundle (`analyze.mjs` + `grammars/`) is still a local build that
-  `scripts/install.py` adds; a git install uses the built-in Python analysis.
+  above. The analyzer bundle (`analyze.mjs` + `grammars/`) is build output and never on main: a
+  pin of main uses the built-in Python analysis; a pin of the `hermes-plugin-dist` branch (built
+  by `scripts/build-plugin-dist`, same subdirectory, `SOURCE` names the main commit) carries the
+  bundle, which adapter-config mode picks up from next to `legacy_config.py`.
 
 ## Verification
 
