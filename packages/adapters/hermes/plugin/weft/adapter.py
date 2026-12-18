@@ -679,12 +679,14 @@ class Config:
 
     @staticmethod
     def load(path: Optional[Path] = None, profile: Optional[str] = None) -> Optional["Config"]:
-        """Read the adapter config; None (adapter disabled) when absent or this profile has no agent."""
+        """Read the adapter config; None (adapter disabled) when absent or this profile has no agent.
+        The reader ships in the plugin tree (legacy_config.py), so a git/pinned install of this
+        directory runs adapter-config mode exactly like the development installer's copy."""
         try:
             from .legacy_config import load
         except ImportError:
             try:
-                from legacy_config import load  # only the development installer supplies this module
+                from legacy_config import load  # plugin modules imported top-level (scripts)
             except ImportError:
                 return None
         return load(path, profile)

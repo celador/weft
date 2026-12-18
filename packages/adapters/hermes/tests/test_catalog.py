@@ -215,7 +215,7 @@ class CatalogTests(unittest.TestCase):
         dest.mkdir(parents=True)
         for name in mod.PLUGIN_FILES:
             shutil.copy2(PKG / 'plugin/weft' / name, dest / name)
-        shutil.copy2(PKG / 'installer/legacy_config.py', dest / 'legacy_config.py')
+        self.assertIn('legacy_config.py', mod.PLUGIN_FILES)  # adapter-config mode ships in the plugin tree
         p = subprocess.run([sys.executable, '-c', 'import weft; import weft.legacy_config'], cwd=dest.parent, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
 

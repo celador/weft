@@ -101,6 +101,7 @@ Peers shown by the pane/tools are Hermes processes visible on this host, not a g
   outputs are excluded from edit reporting. This is not a general secret detector for arbitrary code.
 - **Credentials:** catalog code reads its declared agent token only through Hermes secret scope.
   It does not read `.env`, `auth.json`, keychains, or CLI token files. No OAuth logic or provider tokens.
+  The one exception is operator-selected adapter-config mode, below.
 - **Commands:** bounded Git inspection; optional Node analyzer only at the user-configured path.
   `/weft setup` and `/weft feed` invoke the pinned npm CLI with stdin closed and a timeout (240s/60s).
   Setup downloads the official CLI/dependencies through npm, starts Weft's local Wrangler gateway
@@ -114,10 +115,19 @@ Peers shown by the pane/tools are Hermes processes visible on this host, not a g
   (`WEFT_HERMES_CACHE` overrides it). Snapshots contain paths, symbol keys and diagnostic text,
   not source diffs or tokens; same-host Hermes processes can see each other's snapshots. Dead
   snapshots older than a day are pruned when read. Remove that directory to clear local history.
-- **Legacy development install:** `scripts/install.py` (outside this catalog subdirectory) optionally
-  supplies `legacy_config.py`, a multi-repo file-based credential reader and auto-land configuration.
-  It is **not shipped in the catalog tree**, cannot activate there, and the catalog does not install
-  itself over that development distribution. Existing development installs remain unchanged.
+- **Adapter-config mode (operator/development installs):** `legacy_config.py` in this directory reads
+  a multi-repo config file instead of per-checkout `.weft/` links. It runs **only** when the host
+  sets `WEFT_HERMES_CONFIG` (Irios Cloud's runner writes that file and names it in the gateway's
+  environment) or when this repo's `scripts/install.py` made the copy (it writes `INSTALLED.json`).
+  It then reads that JSON file (default `~/.config/weft/hermes-adapter.json`: gateway URL, agent
+  ids, per-repo agent tokens, land tokens and project map) and the environment overrides
+  `WEFT_HERMES_URL`, `WEFT_HERMES_TOKEN`, `WEFT_HERMES_AGENT`, `WEFT_HERMES_REPO`, `WEFT_HERMES_MODE`,
+  `WEFT_HERMES_CACHE`; it may also post lands to that gateway (`auto_land`, on by default in this
+  mode). A catalog install with neither marker never imports it and keeps the credential rules
+  above. The analyzer bundle (`analyze.mjs` + `grammars/`) is build output and never on main: a
+  pin of main uses the built-in Python analysis; a pin of the `hermes-plugin-dist` branch (built
+  by `scripts/build-plugin-dist`, same subdirectory, `SOURCE` names the main commit) carries the
+  bundle, which adapter-config mode picks up from next to `legacy_config.py`.
 
 ## Verification
 

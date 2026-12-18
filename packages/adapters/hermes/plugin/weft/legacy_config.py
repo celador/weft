@@ -1,5 +1,14 @@
-"""Development-installer-only configuration reader; NOT part of the catalog subdirectory.
-Copied beside adapter.py only by scripts/install.py. Catalog credentials use agent.secret_scope.
+"""Adapter-config mode: the multi-repo config file reader (``hermes-adapter.json``).
+
+Used only when ``adapter.installer_managed()`` is true: the operator set ``WEFT_HERMES_CONFIG``
+(Irios Cloud's runner writes that file and names it), or ``scripts/install.py`` made this copy
+(it writes ``INSTALLED.json``). A catalog install has neither, never calls this module, and keeps
+reading its credentials through Hermes secret scope (standalone.py).
+
+Reads: the JSON file at ``WEFT_HERMES_CONFIG`` (default ``~/.config/weft/hermes-adapter.json``:
+gateway URL, per-profile agent ids and repo tokens, land tokens) and the overrides
+``WEFT_HERMES_URL``, ``WEFT_HERMES_TOKEN``, ``WEFT_HERMES_AGENT``, ``WEFT_HERMES_REPO``,
+``WEFT_HERMES_CACHE``.
 """
 from __future__ import annotations
 

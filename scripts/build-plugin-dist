@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Build the complete Hermes plugin tree for a pinned install and commit it to `hermes-plugin-dist`.
+
+A git install of `packages/adapters/hermes/plugin/weft` from main has the plugin code but not the
+analyzer bundle: `analyze.mjs` + `grammars/*.wasm` are build output and never go to main. Without
+them a TypeScript/JavaScript edit is reported as one whole-file key (`path#*`) and only Python gets
+declaration keys (measured on otto-cloud's last 30 commits: 82.6% of the bundle's TS+Python write
+keys, 0% for TS). This script makes the tree that the development installer would copy, minus its
+INSTALLED.json, and commits it to the branch `hermes-plugin-dist`, one commit per build:
+
+    packages/adapters/hermes/plugin/weft/   every git-tracked plugin file at the source commit
+        analyze.mjs, grammars/*.wasm         built by packages/adapters/hermes/scripts/build.mjs
+        ANALYZER-LICENSE                     the distributed-build terms + third-party notices
+        SOURCE                               repo, source commit (on main), subdir, node version
+
+The plugin keeps its monorepo path, so a pin works with the same subdir as a main pin (and with
+otto-cloud's reviewed-plugin allowlist, which names that subdir):
+
+    hermes plugins install https://github.com/celador/weft#packages/adapters/hermes/plugin/weft --ref <dist commit>
+
+The branch shares no history with main (its first commit is a root commit). Building never touches
+the working tree, the index or HEAD: the tree is assembled in a temp dir and committed with plumbing.
+The analyzer is built from the current checkout, so the source must be HEAD with a clean tree.
+
+Usage (from a checkout of weft with `pnpm install` done):
+    scripts/build-plugin-dist [--source REV] [--branch hermes-plugin-dist] [--allow-unlanded]
+                              [--push] [--remote origin]
+Prints `WEFT_PIN=<40-hex> SUBDIR=<subdir> SOURCE=hermes-plugin-dist` on the last line.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+SUBDIR = "packages/adapters/hermes/plugin/weft"
+REPO_URL = "https://github.com/celador/weft"
+ZERO = "0" * 40
+
+
+def git(root: Path, *args: str, env: dict | None = None, check: bool = True, data: bytes | None = None) -> str:
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, input=data,
+                       env={**os.environ, **(env or {})})
+    if check and p.returncode != 0:
+        sys.exit(f"git {' '.join(args)} failed: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout.decode(errors="replace").strip() if p.returncode == 0 else ""
+
+
+def resolve(root: Path, rev: str) -> str:
+    return git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False)
+
+
+def on_main(root: Path, remote: str, sha: str) -> str:
+    """The main ref that contains ``sha`` ('' when none does)."""
+    for ref in (f"refs/remotes/{remote}/main", "refs/heads/main"):
+        if resolve(root, ref) and subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", sha, ref],
+                                                 capture_output=True).returncode == 0:
+            return ref
+    return ""
+
+
+def export_plugin(root: Path, sha: str, dest: Path) -> list[str]:
+    """Every git-tracked file of SUBDIR at ``sha`` (git archive), under ``dest/SUBDIR``."""
+    tar = subprocess.run(["git", "-C", str(root), "archive", "--format=tar", sha, SUBDIR], capture_output=True)
+    if tar.returncode != 0:
+        sys.exit(f"git archive {sha} {SUBDIR} failed: {tar.stderr.decode(errors='replace').strip()}")
+    with tarfile.open(fileobj=io.BytesIO(tar.stdout)) as tf:
+        members = [m for m in tf.getmembers() if m.isfile() or m.isdir()]
+        try:
+            tf.extractall(dest, members=members, filter="data")
+        except TypeError:  # Python < 3.12: no extraction filters (git archive output is trusted)
+            tf.extractall(dest, members=members)
+        return sorted(m.name for m in members if m.isfile())
+
+
+def build_bundle(root: Path, out: Path) -> None:
+    script = root / "packages/adapters/hermes/scripts/build.mjs"
+    p = subprocess.run(["node", str(script), str(out / "analyze.mjs")], capture_output=True, text=True, cwd=root)
+    if p.returncode != 0:
+        sys.exit(f"analyzer build failed (run `pnpm install` first):\n{p.stdout}{p.stderr}")
+    # Same probe as scripts/install.py: TypeScript + tree-sitter Python must both answer.
+    probe = subprocess.run(["node", str(out / "analyze.mjs")], capture_output=True, text=True, timeout=60,
+                           input='{"files":[{"path":"a.ts","before":"","after":"export const a = 1;"},'
+                                 '{"path":"b.py","before":"","after":"def b():\\n    return 1\\n"}]}')
+    if '"ok":true' not in probe.stdout or "b.py#b" not in probe.stdout or "a.ts#a" not in probe.stdout:
+        sys.exit(f"analyzer bundle probe failed: {probe.stdout[:500]} {probe.stderr[:500]}")
+
+
+def analyzer_license(root: Path, bundle_dir: Path) -> str:
+    """The LICENSE text every build Weft distributes carries (fails on a non-permissive bundled package)."""
+    code = ("const m = await import(process.argv[1]); "
+            "process.stdout.write(m.buildLicense({ dists: [process.argv[2]], root: process.argv[3] }));")
+    p = subprocess.run(["node", "--input-type=module", "-e", code,
+                        (root / "scripts/third-party-notices.mjs").as_uri(), str(bundle_dir), str(root)],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.exit(f"license notice failed: {p.stderr.strip()}")
+    return p.stdout
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--source", default="HEAD", help="main commit to build (default HEAD; must be the checkout's HEAD)")
+    ap.add_argument("--branch", default="hermes-plugin-dist")
+    ap.add_argument("--remote", default="origin")
+    ap.add_argument("--allow-unlanded", action="store_true", help="build a commit that is not on main (local tests only)")
+    ap.add_argument("--push", action="store_true", help="push the branch to --remote after committing")
+    args = ap.parse_args()
+
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    sha = resolve(root, args.source)
+    if not sha:
+        sys.exit(f"--source {args.source} is not a commit")
+    if sha != resolve(root, "HEAD"):
+        sys.exit(f"--source {sha[:12]} is not HEAD: the analyzer is built from the working tree, check it out first")
+    dirty = git(root, "status", "--porcelain", "--untracked-files=no", "--", "packages", "scripts", "licenses",
+                "pnpm-lock.yaml")
+    if dirty:
+        sys.exit(f"uncommitted changes would leak into the build:\n{dirty}")
+    main_ref = on_main(root, args.remote, sha)
+    if not main_ref and not args.allow_unlanded:
+        sys.exit(f"{sha[:12]} is not on main; land it first (or --allow-unlanded for a local test build)")
+    if args.push and not main_ref:
+        sys.exit("refusing to push a build of a commit that is not on main")
+
+    with tempfile.TemporaryDirectory(prefix="weft-plugin-dist-") as tmp:
+        tree, build = Path(tmp) / "tree", Path(tmp) / "build"
+        tree.mkdir()
+        build.mkdir()
+        files = export_plugin(root, sha, tree)
+        plugin = tree / SUBDIR
+        for required in ("plugin.yaml", "__init__.py", "adapter.py", "wcp.py", "legacy_config.py"):
+            if not (plugin / required).is_file():
+                sys.exit(f"{SUBDIR}/{required} missing at {sha[:12]}")
+        for built in ("analyze.mjs", "grammars", "SOURCE", "ANALYZER-LICENSE", "INSTALLED.json"):
+            if (plugin / built).exists():
+                sys.exit(f"{SUBDIR}/{built} is tracked on main; built files never go to main")
+        build_bundle(root, build)
+        shutil.copy2(build / "analyze.mjs", plugin / "analyze.mjs")
+        shutil.copytree(build / "grammars", plugin / "grammars")
+        (plugin / "ANALYZER-LICENSE").write_text(analyzer_license(root, build))
+        node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+        grammars = sorted(p.name for p in (plugin / "grammars").glob("*.wasm"))
+        (plugin / "SOURCE").write_text(
+            f"repo: {REPO_URL}\n"
+            f"commit: {sha}\n"
+            f"main: {main_ref or 'NOT ON MAIN (local test build)'}\n"
+            f"subdir: {SUBDIR}\n"
+            f"built: analyze.mjs + grammars/ ({len(grammars)} wasm) by packages/adapters/hermes/scripts/build.mjs, node {node}\n"
+            f"files: {len(files)} tracked plugin files + analyze.mjs + grammars/ + ANALYZER-LICENSE + SOURCE\n")
+
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index"), "GIT_WORK_TREE": str(tree)}
+        git(root, "--work-tree", str(tree), "add", "-A", "-f", ".", env=env)
+        new_tree = git(root, "write-tree", env=env)
+        ref = f"refs/heads/{args.branch}"
+        tip = resolve(root, ref)
+        if tip and git(root, "rev-parse", f"{tip}^{{tree}}") == new_tree:
+            commit = tip
+            print(f"{args.branch} already holds this exact tree at {tip[:12]}; no new commit")
+        else:
+            msg = (f"hermes-plugin-dist: weft plugin at {sha[:12]} + analyze.mjs + grammars\n\n"
+                   f"Source: {REPO_URL}/commit/{sha}\nSubdir: {SUBDIR}\n")
+            commit = git(root, "commit-tree", new_tree, *(["-p", tip] if tip else []), "-m", msg)
+            git(root, "update-ref", ref, commit, tip or ZERO)
+            print(f"{args.branch}: {tip[:12] if tip else '(new branch)'} -> {commit[:12]}")
+    if args.push:
+        git(root, "push", args.remote, f"{ref}:{ref}")
+        print(f"pushed {args.branch} to {args.remote}")
+    print(json.dumps({"source": sha, "dist": commit, "branch": args.branch, "subdir": SUBDIR}))
+    print(f"WEFT_PIN={commit} SUBDIR={SUBDIR} SOURCE={args.branch}")
+
+
+if __name__ == "__main__":
+    main()
