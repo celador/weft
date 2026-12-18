@@ -89,7 +89,7 @@ def load_config(path: Optional[Path] = None) -> dict:
         from .legacy_config import read_raw
     except ImportError:
         try:
-            from legacy_config import read_raw  # development installer only, absent from catalog
+            from legacy_config import read_raw  # plugin modules imported top-level (scripts)
         except ImportError:
             return {}
     return read_raw(path or config_path())
