@@ -1,0 +1,6 @@
+repo: https://github.com/celador/weft
+commit: 95ad53ed1f7ba5bfa746edf5bbd04516690223e6
+main: refs/remotes/origin/main
+subdir: packages/adapters/hermes/plugin/weft
+built: analyze.mjs + grammars/ (12 wasm) by packages/adapters/hermes/scripts/build.mjs, node v22.24.0
+files: 17 tracked plugin files + analyze.mjs + grammars/ + ANALYZER-LICENSE + SOURCE
