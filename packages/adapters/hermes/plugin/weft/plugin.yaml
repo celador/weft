@@ -1,5 +1,5 @@
 name: weft
-version: 0.4.3
+version: 0.4.4
 manifest_version: 2
 description: "Edit-time coordination for coding agents: reports every edit to a Weft gateway (local by default) and puts conflict diagnostics from other agents into your agent's tool results before it overwrites their work. Tools weft_status / weft_inbox, /weft command, Desktop live-feed pane. Silent until a checkout is linked and its agent token is configured in Hermes."
 author: "Weft (github.com/celador/weft)"
@@ -77,3 +77,8 @@ config_schema:
     default: 8
     label: Terminal capture budget (seconds)
     description: "How long an opaque terminal / execute_code call may spend snapshotting every worktree of a repo before it runs (the opaque-call rule). Hermes fails a tool hook closed after 30 s, so whatever is not captured by then is left out (logged as 'wide capture cut'); worktrees the call names or this session works in are always captured first. Range 0.5-20."
+  hook_watchdog_s:
+    type: number
+    default: 20
+    label: Tool hook watchdog (seconds)
+    description: "The longest Weft may hold a tool call before it runs (and after). Past it the call runs without waiting and Weft drops that call's capture (logged). Keep it under Hermes's plugins.hook_callback_timeout (30 s): Hermes refuses every tool call of every chat for a minute when a hook passes that. 0 turns the watchdog off. Range 0-25."

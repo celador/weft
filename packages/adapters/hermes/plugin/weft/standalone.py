@@ -58,6 +58,7 @@ class Settings:
     trusted_gateways: List[str] = field(default_factory=list)
     analyzer: str = ""
     capture_budget_s: float = 8.0
+    hook_watchdog_s: float = 20.0
 
     @staticmethod
     def read(get: Callable[[str, Any], Any]) -> "Settings":
@@ -85,7 +86,8 @@ class Settings:
             enabled=enabled is not False, mode=mode if mode in ("advise", "enforce") else "advise",
             project_dirs=items("project_dirs"), gateway_url=norm_url(text("gateway_url")),
             repo=text("repo"), agent=text("agent"), trusted_gateways=items("trusted_gateways"),
-            analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0))
+            analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0),
+            hook_watchdog_s=seconds("hook_watchdog_s", 20.0, 0.0, 25.0))
 
 
 def _read_text(path: str, limit: int = 8192) -> Optional[str]:

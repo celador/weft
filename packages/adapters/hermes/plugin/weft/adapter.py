@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import atexit
 import collections
+import contextvars
 import difflib
 import hashlib
 import json
@@ -75,13 +76,19 @@ except ImportError:  # pragma: no cover
 
 _land.TIMEOUT_CLAMP = clamp_timeout  # git calls in land.py respect a hook's time budget too
 
-ADAPTER_VERSION = "0.4.3"
+ADAPTER_VERSION = "0.4.4"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
 # around them (checkpoints + auto-land), whatever directory the command cd's into.
 WATCH_TOOLS = TERMINAL_TOOLS | {"execute_code"}
 COMPLETION_TOOLS = {"kanban_complete", "kanban_request_review"}
+# Tools whose pre_tool_call does real work (a capture, an analysis, a gate). Every other tool
+# returns from the hook at once: it has nothing for Weft to look at.
+GUARDED_TOOLS = EDIT_TOOLS | WATCH_TOOLS | COMPLETION_TOOLS
+# Hook calls the watchdog stopped waiting for that may still run at once; past it, hooks skip
+# Weft (fail open) until one finishes, so a stuck repo never piles up threads.
+MAX_LATE_HOOKS = 4
 GIT_PULL = re.compile(r"\bgit\b[^|;&]*\bpull\b")
 TRUNK_TTL_S = 600.0     # re-detect a repo's trunk branch at most this often
 LAND_RETRY_S = 60.0     # a pending (failed) auto-land is retried at most this often
@@ -605,6 +612,11 @@ class Config:
     # best effort within ``capture_budget_s`` (what is not captured by then is left out).
     hook_budget_s: float = 10.0
     capture_budget_s: float = 8.0
+    # Hard cap on how long a tool hook may hold the tool call, whatever it is doing (the budget
+    # above only clamps git / network waits). Past it the router returns (fail open) and lets the
+    # work finish in the background: see ``WeftRouter._guarded``. Also kept under two thirds of
+    # Hermes's own ``plugins.hook_callback_timeout``.
+    hook_watchdog_s: float = 20.0
 
     @property
     def route_key(self) -> str:
@@ -675,7 +687,7 @@ class Config:
             url="", repo="", token="", agent=f"hermes-{profile}", profile=profile, roots=[], mode=st.mode,
             node="", analyzer=analyzer, log_path=log_path, default_mode=st.mode,
             excludes=[_real(x) for x in DEFAULT_EXCLUDES], auto_land=False, links=links, settings=st,
-            async_advise=True, capture_budget_s=st.capture_budget_s)
+            async_advise=True, capture_budget_s=st.capture_budget_s, hook_watchdog_s=st.hook_watchdog_s)
 
     @staticmethod
     def load(path: Optional[Path] = None, profile: Optional[str] = None) -> Optional["Config"]:
@@ -1471,6 +1483,55 @@ _CLEAN: Dict[str, Tuple[tuple, str, float]] = {}   # worktree -> (git state sign
 _CLEAN_LOCK = threading.Lock()
 _WORKTREE_LISTS: Dict[str, Tuple[float, List[str]]] = {}
 _LIVE_ADAPTERS: "weakref.WeakSet[WeftAdapter]" = weakref.WeakSet()
+_STATUS_READS: Dict[str, Tuple[tuple, Any]] = {}  # status file -> (stat signature, parsed JSON)
+_STATUS_READS_LOCK = threading.Lock()
+
+
+def status_snapshots(directory: Optional[Path], skip: Optional[Path], newer_than: float) -> List[dict]:
+    """Other sessions' status files (``status.Recorder``) last written at or after ``newer_than``
+    (epoch seconds), parsed. A file is read again only when its stat signature changed: the
+    status directory keeps every session the machine ever ran (thousands of files on a busy
+    Mac), and a terminal call that changed many files asks once per file, so reading them all
+    each time cost seconds inside the tool hook."""
+    if directory is None:
+        return []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    skip_path = str(skip) if skip is not None else ""
+    out: List[dict] = []
+    seen: set = set()
+    for e in entries:
+        if not e.name.endswith(".json") or e.path == skip_path:
+            continue
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        if st.st_mtime < newer_than:
+            continue
+        seen.add(e.path)
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        with _STATUS_READS_LOCK:
+            hit = _STATUS_READS.get(e.path)
+        if hit is not None and hit[0] == sig:
+            snap = hit[1]
+        else:
+            try:
+                with open(e.path, "r", encoding="utf-8") as f:
+                    snap = json.loads(f.read())
+            except (OSError, ValueError):
+                snap = None
+            with _STATUS_READS_LOCK:
+                _STATUS_READS[e.path] = (sig, snap)
+        if isinstance(snap, dict):
+            out.append(snap)
+    with _STATUS_READS_LOCK:
+        if len(_STATUS_READS) > 4096:
+            for path in [p for p in _STATUS_READS if p not in seen]:
+                _STATUS_READS.pop(path, None)
+    return out
 
 
 def _snap_pool(kind: str) -> ThreadPoolExecutor:
@@ -2594,21 +2655,9 @@ class WeftAdapter:
                 found.append((other.workspace, other.change))
         directory = self.rec.directory
         if directory is not None:
-            try:
-                files = list(directory.glob("*.json"))
-            except OSError:
-                files = []
-            fresh = time.time() - OWNER_FRESH_S
-            for f in files:
-                if f == self.rec.path:
-                    continue
-                try:
-                    if f.stat().st_mtime < fresh:
-                        continue  # a live session's heartbeat rewrites its file every ~30 s
-                    snap = json.loads(f.read_text())
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(snap, dict) or snap.get("ended") or snap.get("pid") == os.getpid():
+            for snap in status_snapshots(directory, self.rec.path, time.time() - OWNER_FRESH_S):
+                # (a live session's heartbeat rewrites its file every ~30 s)
+                if snap.get("ended") or snap.get("pid") == os.getpid():
                     continue
                 ws, change = snap.get("workspace"), snap.get("change")
                 if not (isinstance(ws, str) and ws and change and change != self.change):
@@ -2640,16 +2689,11 @@ class WeftAdapter:
         directory = self.rec.directory
         if directory is None:
             return None
-        try:
-            files = list(directory.glob("*.json"))
-        except OSError:
-            return None
-        for f in files:
-            if f == self.rec.path:
-                continue
+        # A file last written before BUSY_STALE_S holds no window that can cover a change made
+        # now: an open one that old no longer counts (``_covers``), a closed one ended before.
+        for snap in status_snapshots(directory, self.rec.path, now - BUSY_STALE_S):
             try:
-                snap = json.loads(f.read_text())
-                if not isinstance(snap, dict) or snap.get("pid") == os.getpid() or snap.get("ended"):
+                if snap.get("pid") == os.getpid() or snap.get("ended"):
                     continue
                 if snap.get("change") == self.change or not status.pid_alive(snap.get("pid")):
                     continue
@@ -3201,6 +3245,10 @@ class WeftRouter:
         self._loader = loader
         self._clock = clock
         self._loaded_at = clock()
+        # Hook calls the watchdog gave up waiting for that are still running (``_guarded``).
+        self._late = 0
+        self._late_lock = threading.Lock()
+        self._skip_logged_at = -1e9
 
     def _reload(self) -> bool:
         """Re-read the config (rate-limited to once per ``RELOAD_EVERY_S``); True when it was
@@ -3463,9 +3511,97 @@ class WeftRouter:
         return self.adapter_for(hit[1], self.session_key(kw or {})) if hit else None
 
     def pre_tool_call(self, tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> Optional[dict]:
-        # One budget for the whole hook call, whatever number of repos it fans out to.
-        with hook_budget(self.cfg.hook_budget_s):
-            return self._pre_tool_call(tool_name, args, **kw)
+        if normalize_tool(tool_name) not in GUARDED_TOOLS:
+            # web_search, read_file...: no repo to capture or gate, so nothing to wait on. Only
+            # the session id -> conversation bookkeeping, as before.
+            try:
+                self.session_key(kw)
+            except Exception as err:  # fail open
+                self.log(f"route {normalize_tool(tool_name)} failed open: {err!r}")
+            return None
+        call_id = str(kw.get("tool_call_id") or "")
+
+        def budgeted() -> Optional[dict]:
+            # One budget for the whole hook call, whatever number of repos it fans out to.
+            with hook_budget(self.cfg.hook_budget_s):
+                return self._pre_tool_call(tool_name, args, **kw)
+
+        def late() -> None:
+            # The tool ran without waiting for this capture, so what it set up for the call is
+            # not a before-picture of it: drop it (snapshots, capture windows, HEAD watch).
+            for adapter in self._live(self.session_key(kw)):
+                adapter.abandon(call_id)
+
+        return self._guarded("pre_tool_call", f"{normalize_tool(tool_name)} {call_id[:40]}", budgeted,
+                             on_late=late if call_id else None)
+
+    def _guarded(self, hook: str, what: str, fn: Callable[[], Any],
+                 on_late: Optional[Callable[[], None]] = None) -> Any:
+        """Run one hook's work on its own thread and wait at most ``hook_watchdog_s`` for it.
+
+        Hermes fails ``pre_tool_call`` CLOSED when a callback passes ``plugins.hook_callback_timeout``
+        (30 s) and then refuses every tool call of every chat for a minute ("pre_tool_call plugin
+        callback timed out or is still running"). The hook budget only clamps git and gateway
+        waits; this bounds everything else too (file reads, lock waits, CPU starved by parallel
+        chats). Past the watchdog the hook returns None (fail open: the tool runs), the work
+        finishes in the background and ``on_late`` runs after it. While ``MAX_LATE_HOOKS`` such
+        late hooks are still running, further hooks skip Weft entirely (fail open, logged) so a
+        stuck repo cannot pile up threads."""
+        limit = float(self.cfg.hook_watchdog_s or 0)
+        if limit <= 0:
+            return fn()
+        with self._late_lock:
+            busy = self._late
+        if busy >= MAX_LATE_HOOKS:
+            now = time.monotonic()
+            if now - self._skip_logged_at > 60.0:
+                self._skip_logged_at = now
+                self.log(f"{hook} {what}: skipped, {busy} earlier hook call(s) still running past the "
+                         f"{limit:g}s watchdog (fail open; logged once a minute)")
+            return None
+        started = time.monotonic()
+        state: Dict[str, Any] = {"done": False, "late": False, "value": None}
+        gate = threading.Lock()
+        done = threading.Event()
+        context = contextvars.copy_context()  # the caller's profile scope etc.
+
+        def run() -> None:
+            value = None
+            try:
+                value = context.run(fn)
+            except Exception as err:  # fail open
+                self.log(f"{hook} {what} failed open: {err!r}")
+            finally:
+                with gate:
+                    state["done"], state["value"] = True, value
+                    late = state["late"]
+                done.set()
+            if not late:
+                return
+            with self._late_lock:
+                self._late -= 1
+            self.log(f"{hook} {what}: the late hook finished after {time.monotonic() - started:.1f}s")
+            if on_late:
+                try:
+                    on_late()
+                except Exception as err:
+                    self.log(f"{hook} {what}: cleanup after the late hook failed: {err!r}")
+
+        try:
+            threading.Thread(target=run, name=f"weft-{hook}", daemon=True).start()
+        except RuntimeError as err:  # no thread to be had: fail open
+            self.log(f"{hook} {what}: could not start the hook thread ({err}); skipped")
+            return None
+        done.wait(limit)
+        with gate:
+            if state["done"]:
+                return state["value"]
+            state["late"] = True
+            with self._late_lock:
+                self._late += 1
+        self.log(f"{hook} {what}: still running after the {limit:g}s watchdog; the tool runs without "
+                 "waiting (fail open), its Weft capture is dropped")
+        return None
 
     def _pre_tool_call(self, tool_name: str, args: Optional[dict], **kw: Any) -> Optional[dict]:
         name = normalize_tool(tool_name)
@@ -3501,6 +3637,10 @@ class WeftRouter:
         return None
 
     def post_tool_call(self, **kw: Any) -> None:
+        self._guarded("post_tool_call", f"{normalize_tool(kw.get('tool_name'))} "
+                      f"{str(kw.get('tool_call_id') or '')[:40]}", lambda: self._post_tool_call(**kw))
+
+    def _post_tool_call(self, **kw: Any) -> None:
         now = self._clock()
         live = self._live(self.session_key(kw))
         with hook_budget(self.cfg.hook_budget_s):

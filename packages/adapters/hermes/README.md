@@ -158,6 +158,19 @@ always runs `git status`, and a file whose ctime predates the call is never repo
 change. Cost of the cut: an edit an opaque call makes in a worktree that was cut goes unreported (the
 same as for a worktree the adapter never knew).
 
+**Hook watchdog (0.4.4).** The budget above only clamps git and gateway waits; on 2026-12-21 three
+chats running opaque `execute_code` calls at once (19 worktrees in one repo) still pushed one hook
+past 30 s, and Hermes then refused every tool call of every chat for a minute, `web_search`
+included. Now a tool Weft has nothing to capture or gate (anything but `write_file`, `patch`,
+`terminal`, `execute_code` and the kanban completion tools) returns from the hook at once, and
+both tool hooks run their work on a thread the router waits on for at most `hook_watchdog_s`
+(plugin setting, default 20 s, 0-25; 0 = off). Past it the tool runs (fail open), the log says
+`still running after the 20s watchdog`, and when the late capture ends it is dropped, so it is
+never diffed against a tool run it did not precede. At most 4 late hooks run at once; past that,
+hooks skip Weft (logged once a minute) until one ends. Other sessions' status files
+(`~/.cache/weft-hermes/status/`, one per session the machine ever ran) are parsed once per change
+instead of on every check, and files too old to matter are not opened.
+
 Kanban worktrees join the Claude Code adapter: on `on_kanban_worker_spawned` the plugin checks
 whether the worker's workspace is a linked git worktree of a checkout with `.weft/claude.json`
 and, if so, runs that checkout's adapter (`.weft/bin/weft install --dir <worktree> --task
