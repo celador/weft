@@ -479,6 +479,7 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual(a.work_shas, [], "the HEAD move is not recorded as this call's")
         self.assertFalse([s for s in a.client.submits("commit") if s[3].get("kind") == "checkpoint"],
                          "and no checkpoint is posted")
+        self.assertIn("HEAD moves during it are not reported", self.log_text())
 
     def test_a_late_head_move_is_dropped_in_an_enforce_repo_too(self):
         # Changes are reported late in an enforce repo; a checkpoint names one commit as this
@@ -501,7 +502,6 @@ class ReviewFindingTests(WatchdogCase):
         self.assertTrue(a.flush(5))
         self.assertEqual(a.work_shas, [])
         self.assertFalse([s for s in a.client.submits("commit") if s[3].get("kind") == "checkpoint"])
-        self.assertIn("HEAD moves during it are not reported", self.log_text())
         self.assertIn("HEAD moves during it are not reported", self.log_text())
 
     # -- a call without an id -----------------------------------------------------------------
