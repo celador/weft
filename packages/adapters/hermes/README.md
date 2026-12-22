@@ -175,10 +175,13 @@ the after-picture was read`).
 
 Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
 check did not answer within the watchdog is refused, not run unchecked; the message says to retry
-shortly and that it stays refused until Weft's earlier checks have finished. Any `terminal` /
-`execute_code` call that can run git counts as a commit here (`git ci`, a quoted spelling). Which repos a call touches is known once the hook resolved them; before that (and
+shortly and that it stays refused until Weft's earlier checks have finished. What counts as a
+commit here is wider than the commit gate's own match, since without a verdict the doubt goes
+against the call: every `execute_code` call, a command with a `$` or a backtick, one that does
+not parse, and any `git` subcommand not known to be read-only (`git ci`, a quoted spelling). An
+error in the hook (as opposed to a late answer) still fails open, as every adapter error does. Which repos a call touches is known once the hook resolved them; before that (and
 for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
-calls enforce never refuses (a `terminal` command with no git in it), always fail open.
+calls enforce never refuses (`ls`, `git log`, `grep -r commit src/`), always fail open.
 
 Hook threads are bounded when they start: at most 16 are alive at once (a slot is taken at the
 start and given back when the hook's work and cleanup ended), and while 4 hooks are late no new

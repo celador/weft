@@ -231,15 +231,18 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual((commit or {}).get("action"), "block")
         done = r.pre_tool_call(tool_name="kanban_complete", args={}, tool_call_id="k1")
         self.assertEqual((done or {}).get("action"), "block")
-        for i, spelt in enumerate(("git ci -qm x", 'git co""mmit -qm x', "g\\it commit -qm x", "'git' -c a.b=c ci")):
+        for i, spelt in enumerate(("git ci -qm x", 'git co""mmit -qm x', "g\\it commit -qm x", "'git' -c a.b=c ci",
+                                   "$'\\x67it' ci -m x", "sh -c 'git ci -m x'", "/usr/bin/git -C . commit -qm x",
+                                   "X=commit; git $X", "git status; git ci", "git 'unbalanced")):
             out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
                                   tool_call_id=f"g2{i}")
             self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
-        code = r.pre_tool_call(tool_name="execute_code", args={"code": "import subprocess; subprocess.run(['git', 'ci'])"},
-                               tool_call_id="x1")
-        self.assertEqual((code or {}).get("action"), "block")
-        self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && ls"},
-                                          tool_call_id="t1"), "enforce never refuses a command with no git in it")
+        code = r.pre_tool_call(tool_name="execute_code", args={"code": "run(['g' + 'it', 'ci'])"}, tool_call_id="x1")
+        self.assertEqual((code or {}).get("action"), "block", "code is never parsed: it may commit")
+        for i, plain in enumerate(("ls", "grep -r commit src/", "git log --grep=commit", "git status",
+                                   "git -C . diff --stat", "echo 'commit'", "cat ~/github/notes.md")):
+            self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {plain}"},
+                                              tool_call_id=f"t{i}"), f"cannot commit, so fails open: {plain}")
 
     def test_advise_repos_still_fail_open(self):
         r = self.make_router(hook_watchdog_s=0.2)

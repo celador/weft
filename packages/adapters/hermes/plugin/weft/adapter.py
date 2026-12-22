@@ -493,6 +493,46 @@ _GIT_VALUE_OPTS = {"-c", "--namespace", "--exec-path", "--config-env"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 
 
+# git subcommands that cannot make a commit (``may_commit``). Anything else, an alias included,
+# is taken as one.
+GIT_READ_ONLY = {
+    "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote", "blame",
+    "grep", "describe", "cat-file", "shortlog", "name-rev", "merge-base", "for-each-ref", "show-ref",
+    "diff-tree", "diff-index", "diff-files", "whatchanged", "count-objects", "check-ignore", "var",
+    "version", "help", "--version", "--help", "fetch"}
+_GIT_DIR_OPTS = _GIT_VALUE_OPTS | {"-C", "--git-dir", "--work-tree"}
+
+
+def may_commit(tool: str, command: str) -> bool:
+    """Whether a terminal / ``execute_code`` call can be a ``git commit`` as far as its text shows.
+
+    For the hook watchdog only (``WeftRouter.pre_tool_call``): when an enforce repo's check gave
+    no verdict, the doubt goes against the call, so this is wider than the commit gate's own
+    match. True for code (its reach is never parsed); for a command with a ``$`` or a backtick
+    (an expansion or ``$'\\x67it'`` can spell any word); for one that does not parse; for a
+    ``git`` command word whose subcommand is not in ``GIT_READ_ONLY`` (``git ci``, ``git
+    co""mmit``: the shell words are compared, not the text); and for an argument that is itself a
+    command line naming git (``sh -c 'git ci'``). False for the rest: ``ls``, ``git log
+    --grep=commit``, ``grep -r commit src/``. Pure text: no I/O, it runs on the hook's caller."""
+    if tool in OPAQUE_TOOLS:
+        return True
+    if "$" in command or "`" in command:
+        return True
+    words, clean = _shell_words(command)
+    if words is None or not clean:
+        return True
+    for i, word in enumerate(words):
+        if os.path.basename(word) == "git":
+            j = i + 1
+            while j < len(words) and words[j].startswith("-") and words[j] not in GIT_READ_ONLY:
+                j += 2 if words[j] in _GIT_DIR_OPTS else 1
+            if j >= len(words) or words[j] not in GIT_READ_ONLY:
+                return True
+        elif re.search(r"\bgit\b", word) and re.search(r"[\s;|&]", word):
+            return True
+    return False
+
+
 def git_head_writes(command: Any, cwd: Optional[str]) -> Tuple[List[str], bool]:
     """Where ``command`` runs a git subcommand that moves HEAD (``GIT_HEAD_VERBS``): the ``-C``
     directory of each such git invocation, else the directory it runs in (``cwd``, followed
@@ -3648,13 +3688,10 @@ class WeftRouter:
         call = HookCall()
         a = args if isinstance(args, dict) else {}
         command = str(a.get("command") or a.get("code") or "")
-        # What an enforce repo can refuse: an edit, a kanban completion, a commit. A command or
-        # code that can run git at all counts as a commit here (`git ci`, `git co""mmit`, a
-        # script: quotes and backslashes are dropped before the match). Wider than the commit
-        # gate's own match on purpose: without a verdict the doubt goes against the call.
-        flat = re.sub(r"""["'\\]""", "", command)
+        # What an enforce repo can refuse: an edit, a kanban completion, a commit (any call
+        # that can be one as far as its text shows: ``may_commit``).
         gated = (name in EDIT_TOOLS or name in COMPLETION_TOOLS
-                 or (name in WATCH_TOOLS and bool(re.search(r"\b(?:git|commit)\b", flat))))
+                 or (name in WATCH_TOOLS and may_commit(name, command)))
 
         def budgeted() -> Optional[dict]:
             # One budget for the whole hook call, whatever number of repos it fans out to.
@@ -3783,7 +3820,9 @@ class WeftRouter:
             try:
                 try:
                     value = context.run(work)
-                except Exception as err:  # fail open
+                except Exception as err:
+                    # Fail open, enforce repos included: the adapter's rule for every error
+                    # (module docstring, FAIL OPEN), unlike a check that is merely late.
                     self.log(f"{hook} {what} failed open: {err!r}")
                 finally:
                     with gate:
