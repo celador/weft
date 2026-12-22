@@ -501,6 +501,7 @@ GIT_READ_ONLY = {
     "diff-tree", "diff-index", "diff-files", "whatchanged", "count-objects", "check-ignore", "var",
     "version", "help", "--version", "--help", "fetch"}
 _GIT_DIR_OPTS = _GIT_VALUE_OPTS | {"-C", "--git-dir", "--work-tree"}
+_SHELL = re.compile(r"\A(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh)\Z")
 
 
 def may_commit(tool: str, command: str) -> bool:
@@ -508,12 +509,21 @@ def may_commit(tool: str, command: str) -> bool:
 
     For the hook watchdog only (``WeftRouter.pre_tool_call``): when an enforce repo's check gave
     no verdict, the doubt goes against the call, so this is wider than the commit gate's own
-    match. True for code (its reach is never parsed); for a command with a ``$`` or a backtick
-    (an expansion or ``$'\\x67it'`` can spell any word); for one that does not parse; for a
-    ``git`` command word whose subcommand is not in ``GIT_READ_ONLY`` (``git ci``, ``git
-    co""mmit``: the shell words are compared, not the text); and for an argument that is itself a
-    command line naming git (``sh -c 'git ci'``). False for the rest: ``ls``, ``git log
-    --grep=commit``, ``grep -r commit src/``. Pure text: no I/O, it runs on the hook's caller."""
+    match. True when the call's text spells a commit or can hide one:
+
+    - code (``execute_code``): its reach is never parsed;
+    - a ``$`` or a backtick: an expansion or ``$'\\x67it'`` can spell any word;
+    - a command that does not parse;
+    - a word that runs text as code, whatever the text says: a shell or an interpreter (``sh -c
+      "g'i't ci"``, ``python3 -c ...``; with a script file too, which is not read here), ``eval``,
+      ``source``, ``xargs``...;
+    - a ``git`` command word whose subcommand is not in ``GIT_READ_ONLY`` (``git ci``, ``git
+      co""mmit``: the shell words are compared, not the text).
+
+    False for the rest: ``ls``, ``git log --grep=commit``, ``grep -r commit src/``, ``echo "use
+    git here"``. The limit is the call's own text: a program that runs git itself (``make
+    release``, ``./ship.sh``) is not seen here, as it is not by the commit gate.
+    Pure text: no I/O, it runs on the hook's caller."""
     if tool in OPAQUE_TOOLS:
         return True
     if "$" in command or "`" in command:
@@ -522,14 +532,18 @@ def may_commit(tool: str, command: str) -> bool:
     if words is None or not clean:
         return True
     for i, word in enumerate(words):
-        if os.path.basename(word) == "git":
+        base = os.path.basename(word)
+        if word == ".":  # `source` only where a command starts; elsewhere it is the directory
+            if i == 0 or words[i - 1] in _COMMAND_START:
+                return True
+        elif base in _CODE_RUNNERS or _SHELL.match(base) or _INLINE_RUNNER.match(base):
+            return True  # wherever it stands (`env A=1 bash -c ...`): a word, not a position, is matched
+        if base == "git":
             j = i + 1
             while j < len(words) and words[j].startswith("-") and words[j] not in GIT_READ_ONLY:
                 j += 2 if words[j] in _GIT_DIR_OPTS else 1
             if j >= len(words) or words[j] not in GIT_READ_ONLY:
                 return True
-        elif re.search(r"\bgit\b", word) and re.search(r"[\s;|&]", word):
-            return True
     return False
 
 
@@ -1868,6 +1882,8 @@ class HookCall:
     # pre_tool_call: whether a repo the call resolved to is in enforce mode (None: not resolved yet)
     enforce: Optional[bool] = None
     undo: List[Callable[[], None]] = field(default_factory=list)
+    # the key this call's before-picture is pending under (``anon-...`` when Hermes gave no id)
+    pending_key: str = ""
 
 
 _HOOK_CALL: "contextvars.ContextVar[Optional[HookCall]]" = contextvars.ContextVar("weft_hook_call", default=None)
@@ -1881,16 +1897,9 @@ def hook_late() -> bool:
 
 def watchdog_seconds(value: Any) -> float:
     """``hook_watchdog_s`` as the router uses it: 0 (off) to ``WATCHDOG_MAX_S``; what is not a
-    number is the default (a NaN would make ``Event.wait`` raise on every hook)."""
-    if isinstance(value, bool):  # JSON true is not "1 second" (as standalone.Settings.read)
-        return WATCHDOG_DEFAULT_S
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return WATCHDOG_DEFAULT_S
-    if v != v:  # NaN: min/max would pass it through
-        return WATCHDOG_DEFAULT_S
-    return min(max(v, 0.0), WATCHDOG_MAX_S)
+    number (a boolean, a NaN: it would make ``Event.wait`` raise on every hook) is the default.
+    Same parser as the plugin settings (``standalone.clamp_seconds``)."""
+    return standalone.clamp_seconds(value, WATCHDOG_DEFAULT_S, 0.0, WATCHDOG_MAX_S)
 
 
 @dataclass
@@ -2641,6 +2650,8 @@ class WeftAdapter:
             late = call is not None and call.late.is_set()
             if not late:
                 self.pending[pend.call_id] = pend
+                if call is not None:
+                    call.pending_key = pend.call_id  # for the HEAD watch begun next (``watch_begin``)
         if late:
             self._call_writes.pop(pend.call_id, None)
             self._close_window(pend.call_id, drop=True)
@@ -2679,8 +2690,12 @@ class WeftAdapter:
         if name not in GUARDED_TOOLS:
             return  # nothing was captured for it; a call without an id must not touch another's
         pend = self._take_pending(name, call_id)
-        if name in WATCH_TOOLS:  # ("anon" is every id-less terminal call's key: only one of them drops it)
-            self._watch.pop(call_id or "anon", None)
+        if call_id:
+            self._watch.pop(call_id, None)
+        elif pend and (self._watch.get("anon") or {}).get("owner") == pend.call_id:
+            # "anon" is every id-less call's key: dropped only when it is the watch that was
+            # begun with the before-picture just taken, never another running call's
+            self._watch.pop("anon", None)
         self._call_writes.pop(call_id, None)
         if pend:
             self._close_window(pend.call_id, drop=True)
@@ -3176,10 +3191,11 @@ class WeftAdapter:
                 heads[wt] = (git(wt, "rev-parse", "HEAD") or "").strip() or None
             if len(self._watch) > 64:
                 self._watch.pop(next(iter(self._watch)))
-            entry = {"t": time.time(), "tips": tips, "heads": heads, "writes": writes,
-                     "placed": placed, "pull": bool(GIT_PULL.search(command))}
-            self._watch[key] = entry
             call = _HOOK_CALL.get()
+            entry = {"t": time.time(), "tips": tips, "heads": heads, "writes": writes,
+                     "placed": placed, "pull": bool(GIT_PULL.search(command)),
+                     "owner": call.pending_key if call is not None else ""}
+            self._watch[key] = entry
             if call is not None:  # a late hook's watch is dropped when it ends (``HookCall.undo``)
                 call.undo.append(lambda: self._watch.get(key) is entry and self._watch.pop(key, None))
             prev = self.last_tips if self.last_tips is not None else self._swept_tips()

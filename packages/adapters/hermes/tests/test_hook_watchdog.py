@@ -233,14 +233,17 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual((done or {}).get("action"), "block")
         for i, spelt in enumerate(("git ci -qm x", 'git co""mmit -qm x', "g\\it commit -qm x", "'git' -c a.b=c ci",
                                    "$'\\x67it' ci -m x", "sh -c 'git ci -m x'", "/usr/bin/git -C . commit -qm x",
-                                   "X=commit; git $X", "git status; git ci", "git 'unbalanced")):
+                                   "X=commit; git $X", "git status; git ci", "git 'unbalanced",
+                                   """sh -c "g'i't ci -m x\"""", "python3 -c \"run(['gi'+'t','ci'])\"",
+                                   "env A=1 bash -c 'x'", "eval gi''t ci", "echo ci | xargs git", ". ./ship.sh")):
             out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
                                   tool_call_id=f"g2{i}")
             self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
         code = r.pre_tool_call(tool_name="execute_code", args={"code": "run(['g' + 'it', 'ci'])"}, tool_call_id="x1")
         self.assertEqual((code or {}).get("action"), "block", "code is never parsed: it may commit")
         for i, plain in enumerate(("ls", "grep -r commit src/", "git log --grep=commit", "git status",
-                                   "git -C . diff --stat", "echo 'commit'", "cat ~/github/notes.md")):
+                                   "git -C . diff --stat", "echo 'commit'", "cat ~/github/notes.md",
+                                   'echo "use git here"', "ls . src")):
             self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {plain}"},
                                               tool_call_id=f"t{i}"), f"cannot commit, so fails open: {plain}")
 
@@ -375,15 +378,27 @@ class ReviewFindingTests(WatchdogCase):
             self.assertTrue(self.settle(lambda r: "post_tool_call skipped" in self.log_text()))
             # another, id-less terminal call is mid-run: an id-less post of some other tool that
             # finds no thread must leave its HEAD watch alone
-            a._watch["anon"] = {"heads": {}}
-            r.post_tool_call(tool_name="web_search", args={}, tool_call_id="")
-            r.post_tool_call(tool_name="write_file", args={}, tool_call_id="")
+            a._watch["anon"] = {"heads": {}, "owner": "anon-1"}
+            for tool in ("web_search", "write_file", "terminal"):
+                r.post_tool_call(tool_name=tool, args={}, tool_call_id="")
             done = threading.Event()
             r._cleanup(done.set)
             self.assertTrue(done.wait(5), "the cleanup worker got through what was queued")
-            self.assertIn("anon", a._watch)
-            r.post_tool_call(tool_name="terminal", args={}, tool_call_id="")
-            self.assertTrue(self.settle(lambda r: "anon" not in a._watch), "its own post does drop it")
+            self.assertIn("anon", a._watch, "not even an id-less terminal post that has no before-picture of its own")
+        finally:
+            with r._late_lock:
+                r._running -= MAX_HOOK_THREADS
+        # an id-less terminal call's own skipped post drops its own watch, and only that
+        a._watch.clear()
+        cmd = f"cd {self.wt} && ls"
+        self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": cmd}, tool_call_id=""))
+        (key,) = a.pending
+        self.assertEqual(a._watch["anon"]["owner"], key, "the watch knows the before-picture it was begun with")
+        with r._late_lock:
+            r._running += MAX_HOOK_THREADS
+        try:
+            r.post_tool_call(tool_name="terminal", args={"command": cmd}, tool_call_id="")
+            self.assertTrue(self.settle(lambda r: "anon" not in a._watch and not a.pending))
         finally:
             with r._late_lock:
                 r._running -= MAX_HOOK_THREADS

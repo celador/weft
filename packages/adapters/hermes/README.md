@@ -178,7 +178,10 @@ check did not answer within the watchdog is refused, not run unchecked; the mess
 shortly and that it stays refused until Weft's earlier checks have finished. What counts as a
 commit here is wider than the commit gate's own match, since without a verdict the doubt goes
 against the call: every `execute_code` call, a command with a `$` or a backtick, one that does
-not parse, and any `git` subcommand not known to be read-only (`git ci`, a quoted spelling). An
+not parse, one that runs text as code (a shell or an interpreter, `eval`, `xargs`...), and any
+`git` subcommand not known to be read-only (`git ci`, a quoted spelling). The limit is the call's
+own text: a program that runs git itself (`make release`, a script of yours) is not seen here,
+as it is not by the commit gate. An
 error in the hook (as opposed to a late answer) still fails open, as every adapter error does. Which repos a call touches is known once the hook resolved them; before that (and
 for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
 calls enforce never refuses (`ls`, `git log`, `grep -r commit src/`), always fail open.

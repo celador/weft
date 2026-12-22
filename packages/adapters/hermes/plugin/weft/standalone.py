@@ -47,6 +47,18 @@ def is_trusted(url: str, extra: List[str]) -> bool:
     return u in {norm_url(x) for x in extra}
 
 
+def clamp_seconds(value: Any, default: float, low: float, high: float) -> float:
+    """A seconds setting from a config: ``value`` clamped to ``low``..``high``. ``default`` for
+    what is not a number: None, a blank, a boolean (JSON ``true`` is not one second), text that
+    does not parse, and NaN (min/max would pass it through). The one parser of such settings, for
+    the plugin settings here and the adapter-config file (``adapter.watchdog_seconds``)."""
+    try:
+        v = float(value) if not isinstance(value, bool) and value not in ("", None) else default
+    except (TypeError, ValueError):
+        v = default
+    return min(max(v, low), high) if v == v else default
+
+
 @dataclass
 class Settings:
     enabled: bool = True
@@ -73,12 +85,7 @@ class Settings:
             return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, (list, tuple)) else []
 
         def seconds(key: str, default: float, low: float, high: float) -> float:
-            v = get(key, default)
-            try:
-                v = float(v) if not isinstance(v, bool) and v not in ("", None) else default
-            except (TypeError, ValueError):
-                v = default
-            return min(max(v, low), high) if v == v else default
+            return clamp_seconds(get(key, default), default, low, high)
 
         mode = text("mode").lower()
         enabled = get("enabled", True)
