@@ -81,4 +81,4 @@ config_schema:
     type: number
     default: 20
     label: Tool hook watchdog (seconds)
-    description: "The longest Weft may hold a tool call before it runs (and after). Past it the call runs without waiting and Weft drops that call's capture (logged). Keep it under Hermes's plugins.hook_callback_timeout (30 s): Hermes refuses every tool call of every chat for a minute when a hook passes that. 0 turns the watchdog off. Range 0-25."
+    description: "The longest Weft may hold a tool call before it runs (and after). Past it the call runs without waiting and Weft drops that call's capture (logged); in an enforce repo an edit, completion or commit is refused instead of running unchecked. Keep it under Hermes's plugins.hook_callback_timeout (30 s): Hermes refuses every tool call of every chat for a minute when a hook passes that. 0 turns the watchdog off. Range 0-25."

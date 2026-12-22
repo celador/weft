@@ -25,12 +25,12 @@ def read_raw(path):
 
 def load(path=None, profile=None):
     try:
-        from .adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES
+        from .adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES, watchdog_seconds
     except ImportError:
         try:
-            from weft.adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES
+            from weft.adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES, watchdog_seconds
         except ImportError:
-            from adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES
+            from adapter import Config, Root, current_profile, default_config_path, _real, DEFAULT_ROOTS, DEFAULT_PROJECT_DIRS, DEFAULT_EXCLUDES, watchdog_seconds
     path = path or default_config_path()
     profile = profile or current_profile()
     try:
@@ -91,7 +91,8 @@ def load(path=None, profile=None):
         trunks={str(k): str(v) for k, v in (raw.get("trunks") or {}).items()},
         auto_land=raw.get("auto_land", True) is not False,
         capture_budget_s=min(max(float(raw.get("capture_budget_s", 8.0)), 0.5), 20.0),
-        hook_watchdog_s=min(max(float(raw.get("hook_watchdog_s", 20.0)), 0.0), 25.0),
+        # not min/max: they pass a NaN through (json accepts a bare NaN), see watchdog_seconds
+        hook_watchdog_s=watchdog_seconds(raw.get("hook_watchdog_s", 20.0)),
     )
     cfg.mode = cfg.mode_for(repo) if repo else cfg.default_mode
     return cfg
