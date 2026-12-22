@@ -176,15 +176,16 @@ the after-picture was read`).
 Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
 check did not answer within the watchdog is refused, not run unchecked; the message says to retry
 shortly and that it stays refused until Weft's earlier checks have finished. What counts as a
-commit here is wider than the commit gate's own match, since without a verdict the doubt goes
-against the call: every `execute_code` call, a command with a `$` or a backtick, one that does
-not parse, one that runs text as code (a shell or an interpreter, `eval`, `xargs`...), and any
-`git` subcommand not known to be read-only (`git ci`, a quoted spelling). The limit is the call's
-own text: a program that runs git itself (`make release`, a script of yours) is not seen here,
-as it is not by the commit gate. An
+commit here is an allowlist, since without a verdict the doubt goes against the call: a
+`terminal` call is not one only when every command in it is a program known to run no other
+program (`ls`, `cat`, `grep`, `find` without `-exec`... and `git` with a read-only subcommand
+such as `status`, `log`, `diff`), written bare on one line without `$` or a backtick. Every
+`execute_code` call and everything else (`git ci`, `sh -c ...`, an interpreter, `make`, a script,
+a program the list does not know) counts as a commit. Cost: in an enforce repo, an unlisted but
+harmless command whose check is late is refused too, with the same retry message. An
 error in the hook (as opposed to a late answer) still fails open, as every adapter error does. Which repos a call touches is known once the hook resolved them; before that (and
 for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
-calls enforce never refuses (`ls`, `git log`, `grep -r commit src/`), always fail open.
+calls that cannot commit (`ls`, `git log`, `grep -r commit src/`), always fail open.
 
 Hook threads are bounded when they start: at most 16 are alive at once (a slot is taken at the
 start and given back when the hook's work and cleanup ended), and while 4 hooks are late no new

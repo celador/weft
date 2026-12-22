@@ -493,57 +493,92 @@ _GIT_VALUE_OPTS = {"-c", "--namespace", "--exec-path", "--config-env"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 
 
-# git subcommands that cannot make a commit (``may_commit``). Anything else, an alias included,
-# is taken as one.
+# git subcommands that cannot make a commit and take no option that runs a program
+# (``may_commit``). Anything else, an alias included, is taken as one that can.
 GIT_READ_ONLY = {
-    "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote", "blame",
-    "grep", "describe", "cat-file", "shortlog", "name-rev", "merge-base", "for-each-ref", "show-ref",
-    "diff-tree", "diff-index", "diff-files", "whatchanged", "count-objects", "check-ignore", "var",
-    "version", "help", "--version", "--help", "fetch"}
-_GIT_DIR_OPTS = _GIT_VALUE_OPTS | {"-C", "--git-dir", "--work-tree"}
-_SHELL = re.compile(r"\A(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh)\Z")
+    "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "blame", "describe",
+    "cat-file", "merge-base", "for-each-ref", "show-ref", "version"}
+# Programs that run no other program, whatever their arguments (``may_commit``). Deliberately
+# short: `sort` (--compress-program), `rg` (--pre), `sed` (the `e` command), `awk`, `env`, `xargs`,
+# every interpreter and every script are not here, so a call that uses one can commit.
+READ_ONLY_COMMANDS = {
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "echo", "printf", "pwd", "cd", "which",
+    "stat", "diff", "cmp", "uniq", "cut", "tr", "date", "true", "false", "test", "[", "file", "du", "df",
+    "basename", "dirname", "realpath", "readlink", "sleep", "mkdir", "touch", "find"}
+_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
+_SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;"}        # a command word follows
+_REDIRECTS = {">", ">>", "<", "<>", ">&", "<&", "&>", "&>>", ">|"}      # a file (or fd) follows
+_OPERATOR_CHARS = set("();<>|&")  # what shlex (punctuation_chars) returns as operator tokens
+
+
+def _git_options(words: List[str], i: int) -> Tuple[int, List[Tuple[str, Optional[str]]]]:
+    """Walk git's own options after the ``git`` at ``words[i]``: (index of the subcommand word,
+    ``len(words)`` when there is none; the options as (option, value), the value only for ``-C``
+    and the options in ``_GIT_VALUE_OPTS`` that take theirs as the next word). The one walk both
+    ``git_head_writes`` and ``may_commit`` read a git invocation with."""
+    j = i + 1
+    opts: List[Tuple[str, Optional[str]]] = []
+    while j < len(words) and words[j].startswith("-") and words[j] not in _COMMAND_START:
+        opt = words[j]
+        if (opt == "-C" and j + 1 < len(words)) or opt in _GIT_VALUE_OPTS:
+            opts.append((opt, words[j + 1] if j + 1 < len(words) else None))
+            j += 2
+        else:
+            opts.append((opt, None))
+            j += 1
+    return j, opts
 
 
 def may_commit(tool: str, command: str) -> bool:
     """Whether a terminal / ``execute_code`` call can be a ``git commit`` as far as its text shows.
 
     For the hook watchdog only (``WeftRouter.pre_tool_call``): when an enforce repo's check gave
-    no verdict, the doubt goes against the call, so this is wider than the commit gate's own
-    match. True when the call's text spells a commit or can hide one:
+    no verdict, the doubt goes against the call. So this is an allowlist, not a search for
+    spellings of a commit: a call cannot commit only when EVERY command in it is one known to
+    run no other program. False needs all of:
 
-    - code (``execute_code``): its reach is never parsed;
-    - a ``$`` or a backtick: an expansion or ``$'\\x67it'`` can spell any word;
-    - a command that does not parse;
-    - a word that runs text as code, whatever the text says: a shell or an interpreter (``sh -c
-      "g'i't ci"``, ``python3 -c ...``; with a script file too, which is not read here), ``eval``,
-      ``source``, ``xargs``...;
-    - a ``git`` command word whose subcommand is not in ``GIT_READ_ONLY`` (``git ci``, ``git
-      co""mmit``: the shell words are compared, not the text).
+    - a ``terminal`` command (code is never parsed) on one line, without ``$`` or a backtick
+      (an expansion or ``$'\\x67it'`` can spell any word), that parses as shell words;
+    - only plain separators (``;`` ``&&`` ``||`` ``|`` ``&`` ``( )``) and redirections between
+      its commands;
+    - each command word, as the shell would read it (``'l's`` is ``ls``), in
+      ``READ_ONLY_COMMANDS`` and written bare (no path, no ``X=1`` before it), ``find`` without
+      ``-exec`` / ``-ok``; or ``git`` with a ``GIT_READ_ONLY`` subcommand and no ``-c`` /
+      ``--config-env`` / ``--exec-path`` (a config value can name a program to run).
 
-    False for the rest: ``ls``, ``git log --grep=commit``, ``grep -r commit src/``, ``echo "use
-    git here"``. The limit is the call's own text: a program that runs git itself (``make
-    release``, ``./ship.sh``) is not seen here, as it is not by the commit gate.
+    Everything else is True: ``git ci``, ``sh -c ...``, ``perl5.36 -e ...``, ``gawk``, ``env -S``,
+    ``make``, ``./ship.sh``, a program this list does not know. Only the command position is
+    read, so ``grep -r exec src/`` and ``echo "use git here"`` stay False.
     Pure text: no I/O, it runs on the hook's caller."""
     if tool in OPAQUE_TOOLS:
         return True
-    if "$" in command or "`" in command:
+    if any(c in command for c in "$`\n\r"):
         return True
     words, clean = _shell_words(command)
     if words is None or not clean:
         return True
-    for i, word in enumerate(words):
-        base = os.path.basename(word)
-        if word == ".":  # `source` only where a command starts; elsewhere it is the directory
-            if i == 0 or words[i - 1] in _COMMAND_START:
+    start, program, i = True, "", 0
+    while i < len(words):
+        word = words[i]
+        if set(word) <= _OPERATOR_CHARS:
+            if word in _SEPARATORS:
+                start = True
+            elif word in _REDIRECTS:
+                i += 1  # its target is not a command
+            else:
+                return True  # `<(`, `;>`...: not read here
+        elif start:
+            start, program = False, word
+            if word == "git":
+                j, opts = _git_options(words, i)
+                if (j >= len(words) or words[j] not in GIT_READ_ONLY
+                        or any(opt in _GIT_VALUE_OPTS for opt, _ in opts)):
+                    return True
+            elif word not in READ_ONLY_COMMANDS:
                 return True
-        elif base in _CODE_RUNNERS or _SHELL.match(base) or _INLINE_RUNNER.match(base):
-            return True  # wherever it stands (`env A=1 bash -c ...`): a word, not a position, is matched
-        if base == "git":
-            j = i + 1
-            while j < len(words) and words[j].startswith("-") and words[j] not in GIT_READ_ONLY:
-                j += 2 if words[j] in _GIT_DIR_OPTS else 1
-            if j >= len(words) or words[j] not in GIT_READ_ONLY:
-                return True
+        elif program == "find" and word in _FIND_RUNS:
+            return True
+        i += 1
     return False
 
 
@@ -590,18 +625,13 @@ def git_head_writes(command: Any, cwd: Optional[str]) -> Tuple[List[str], bool]:
             continue
         if os.path.basename(w) != "git":
             continue
-        j, where = i + 1, here
-        while j < len(words) and words[j].startswith("-") and words[j] not in _COMMAND_START:
-            opt = words[j]
-            if opt == "-C" and j + 1 < len(words):
-                where = place(words[j + 1], where)
-                j += 2
-            elif opt in _GIT_VALUE_OPTS:
-                j += 2
-            else:
-                if opt.startswith(("--git-dir", "--work-tree")):
-                    where = None
-                j += 1
+        j, opts = _git_options(words, i)
+        where = here
+        for opt, value in opts:
+            if opt == "-C":
+                where = place(value or "", where)
+            elif opt.startswith(("--git-dir", "--work-tree")):
+                where = None
         if j < len(words) and words[j] in GIT_HEAD_VERBS:
             if where is None:
                 unplaced = True

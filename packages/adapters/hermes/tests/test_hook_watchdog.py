@@ -235,7 +235,12 @@ class ReviewFindingTests(WatchdogCase):
                                    "$'\\x67it' ci -m x", "sh -c 'git ci -m x'", "/usr/bin/git -C . commit -qm x",
                                    "X=commit; git $X", "git status; git ci", "git 'unbalanced",
                                    """sh -c "g'i't ci -m x\"""", "python3 -c \"run(['gi'+'t','ci'])\"",
-                                   "env A=1 bash -c 'x'", "eval gi''t ci", "echo ci | xargs git", ". ./ship.sh")):
+                                   "env A=1 bash -c 'x'", "eval gi''t ci", "echo ci | xargs git", ". ./ship.sh",
+                                   """perl5.36 -e 'system("git commit -m x")'""", "lua5.4 -e x", "pypy3 -c x",
+                                   """gawk 'BEGIN{system("git ci")}'""", "env -S 'git ci -m x'", "make release",
+                                   "./ship.sh", "ls\ngit ci", "ls;>f git ci", "cat <(git ci)", "PATH=/x ls",
+                                   "git -c core.fsmonitor=./x status", "find . -name x -exec git ci ;",
+                                   "/tmp/ls", "sort --compress-program=x f", "git --git-dir=.git ci", "git")):
             out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
                                   tool_call_id=f"g2{i}")
             self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
@@ -243,7 +248,9 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual((code or {}).get("action"), "block", "code is never parsed: it may commit")
         for i, plain in enumerate(("ls", "grep -r commit src/", "git log --grep=commit", "git status",
                                    "git -C . diff --stat", "echo 'commit'", "cat ~/github/notes.md",
-                                   'echo "use git here"', "ls . src")):
+                                   'echo "use git here"', "ls . src", "grep -r exec src/", "ls /bin/sh",
+                                   "grep node package.json", "echo source", "git status 2>&1 | head -5",
+                                   "find . -name '*.md' > /dev/null; ls", "'l's -la", "git --no-pager log -3")):
             self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {plain}"},
                                               tool_call_id=f"t{i}"), f"cannot commit, so fails open: {plain}")
 
