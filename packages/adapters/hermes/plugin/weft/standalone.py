@@ -54,7 +54,7 @@ def clamp_seconds(value: Any, default: float, low: float, high: float) -> float:
     the plugin settings here and the adapter-config file (``adapter.watchdog_seconds``)."""
     try:
         v = float(value) if not isinstance(value, bool) and value not in ("", None) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # (a JSON integer too large for a float)
         v = default
     return min(max(v, low), high) if v == v else default
 

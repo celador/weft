@@ -31,7 +31,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "plugin"))
 
 from test_adapter import FakeClient, git  # noqa: E402
-from test_multirepo import Workspace  # noqa: E402
+from test_multirepo import Workspace, commit_all  # noqa: E402
 from weft import adapter as weft_adapter  # noqa: E402
 from weft import legacy_config, standalone  # noqa: E402
 from weft.adapter import MAX_HOOK_THREADS, MAX_LATE_HOOKS, WeftRouter, status_snapshots  # noqa: E402
@@ -59,13 +59,7 @@ class WatchdogCase(Workspace):
 
     def stall(self, method):
         """Make the router's own ``method`` wait for ``self.release`` before doing its work."""
-        real = getattr(self.router, method)
-
-        def slow(*a, **kw):
-            self.release.wait(10)
-            return real(*a, **kw)
-
-        setattr(self.router, method, slow)
+        self.stall_method(self.router, method)
 
     def log_text(self):
         return self.log.read_text() if self.log.exists() else ""
@@ -240,17 +234,20 @@ class ReviewFindingTests(WatchdogCase):
                                    """gawk 'BEGIN{system("git ci")}'""", "env -S 'git ci -m x'", "make release",
                                    "./ship.sh", "ls\ngit ci", "ls;>f git ci", "cat <(git ci)", "PATH=/x ls",
                                    "git -c core.fsmonitor=./x status", "find . -name x -exec git ci ;",
-                                   "/tmp/ls", "sort --compress-program=x f", "git --git-dir=.git ci", "git")):
+                                   "/tmp/ls", "sort --compress-program=x f", "git --git-dir=.git ci", "git",
+                                   "git status", "git log --grep=commit", "git -C . diff --stat", "git -p log",
+                                   "git log -p --ext-diff HEAD", "git --exec-path=/x status",
+                                   "git --config-env=core.pager=X log")):
             out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
                                   tool_call_id=f"g2{i}")
             self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
         code = r.pre_tool_call(tool_name="execute_code", args={"code": "run(['g' + 'it', 'ci'])"}, tool_call_id="x1")
         self.assertEqual((code or {}).get("action"), "block", "code is never parsed: it may commit")
-        for i, plain in enumerate(("ls", "grep -r commit src/", "git log --grep=commit", "git status",
-                                   "git -C . diff --stat", "echo 'commit'", "cat ~/github/notes.md",
+        for i, plain in enumerate(("ls", "grep -r commit src/", "echo ''", "grep -r '' src/",
+                                   "echo 'commit'", "cat ~/github/notes.md",
                                    'echo "use git here"', "ls . src", "grep -r exec src/", "ls /bin/sh",
-                                   "grep node package.json", "echo source", "git status 2>&1 | head -5",
-                                   "find . -name '*.md' > /dev/null; ls", "'l's -la", "git --no-pager log -3")):
+                                   "grep node package.json", "echo source", "ls -la 2>&1 | head -5",
+                                   "find . -name '*.md' > /dev/null; ls", "'l's -la", "echo x >> notes.md")):
             self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {plain}"},
                                               tool_call_id=f"t{i}"), f"cannot commit, so fails open: {plain}")
 
@@ -284,7 +281,7 @@ class ReviewFindingTests(WatchdogCase):
         path = self.tmp / "hermes-adapter.json"
         base = '{"url": "http://fake", "agents": {"test": {"agent": "hermes-test", "tokens": {"alpha": "ta"}}}'
         for raw, want in (("NaN", 20.0), ("Infinity", 25.0), ("-Infinity", 0.0), ('"x"', 20.0),
-                          ("true", 20.0), ("false", 20.0), ("null", 20.0)):
+                          ("true", 20.0), ("false", 20.0), ("null", 20.0), ("1" + "0" * 400, 20.0)):
             path.write_text(base + ', "hook_watchdog_s": ' + raw + "}")  # json.loads takes a bare NaN
             self.assertEqual(legacy_config.load(path, "test").hook_watchdog_s, want, raw)
         st = standalone.Settings.read(lambda k, d=None: {"hook_watchdog_s": float("nan")}.get(k, d))
@@ -424,6 +421,34 @@ class ReviewFindingTests(WatchdogCase):
         self.assertTrue(a.flush(5))
         self.assertEqual(a.client.submits("commit"), [], "never reported as the first call's change")
         self.assertIn("passed its watchdog before the after-picture was read", self.log_text())
+
+    def test_a_post_that_goes_late_while_reading_heads_posts_no_checkpoint(self):
+        r = self.make_router(hook_watchdog_s=5.0)
+        a = r.adapter_for("alpha", "")
+        before = weft_adapter.git(str(self.wt), "rev-parse", "HEAD").strip()
+        (self.wt / "src" / "c.md").write_text("c\n")
+        commit_all(self.wt)
+        a.worktrees[str(self.wt)] = None
+        a._watch["h1"] = {"t": time.time(), "tips": {}, "heads": {str(self.wt): before}, "writes": [],
+                          "placed": [], "pull": False, "owner": ""}
+        call = weft_adapter.HookCall()
+        real = a._workspace_owner
+
+        def owner(wt):  # one of the reads watch_end makes: the watchdog fires during it
+            call.late.set()
+            return real(wt)
+
+        a._workspace_owner = owner
+        token = weft_adapter._HOOK_CALL.set(call)
+        try:
+            a.watch_end("h1", "terminal")
+        finally:
+            weft_adapter._HOOK_CALL.reset(token)
+        self.assertTrue(a.flush(5))
+        self.assertEqual(a.work_shas, [], "the HEAD move is not recorded as this call's")
+        self.assertFalse([s for s in a.client.submits("commit") if s[3].get("kind") == "checkpoint"],
+                         "and no checkpoint is posted")
+        self.assertIn("HEAD moves during it are not reported", self.log_text())
 
     # -- a call without an id -----------------------------------------------------------------
 

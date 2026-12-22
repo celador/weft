@@ -493,14 +493,11 @@ _GIT_VALUE_OPTS = {"-c", "--namespace", "--exec-path", "--config-env"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 
 
-# git subcommands that cannot make a commit and take no option that runs a program
-# (``may_commit``). Anything else, an alias included, is taken as one that can.
-GIT_READ_ONLY = {
-    "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "blame", "describe",
-    "cat-file", "merge-base", "for-each-ref", "show-ref", "version"}
 # Programs that run no other program, whatever their arguments (``may_commit``). Deliberately
 # short: `sort` (--compress-program), `rg` (--pre), `sed` (the `e` command), `awk`, `env`, `xargs`,
-# every interpreter and every script are not here, so a call that uses one can commit.
+# every interpreter and every script are not here, so a call that uses one can commit. Nor is
+# `git`, with any subcommand: a pager, an external diff, a textconv filter, fsmonitor or an alias
+# from the repo's own config makes `git log` or `git status` run a program too.
 READ_ONLY_COMMANDS = {
     "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "echo", "printf", "pwd", "cd", "which",
     "stat", "diff", "cmp", "uniq", "cut", "tr", "date", "true", "false", "test", "[", "file", "du", "df",
@@ -514,8 +511,7 @@ _OPERATOR_CHARS = set("();<>|&")  # what shlex (punctuation_chars) returns as op
 def _git_options(words: List[str], i: int) -> Tuple[int, List[Tuple[str, Optional[str]]]]:
     """Walk git's own options after the ``git`` at ``words[i]``: (index of the subcommand word,
     ``len(words)`` when there is none; the options as (option, value), the value only for ``-C``
-    and the options in ``_GIT_VALUE_OPTS`` that take theirs as the next word). The one walk both
-    ``git_head_writes`` and ``may_commit`` read a git invocation with."""
+    and the options in ``_GIT_VALUE_OPTS`` that take theirs as the next word)."""
     j = i + 1
     opts: List[Tuple[str, Optional[str]]] = []
     while j < len(words) and words[j].startswith("-") and words[j] not in _COMMAND_START:
@@ -543,12 +539,14 @@ def may_commit(tool: str, command: str) -> bool:
       its commands;
     - each command word, as the shell would read it (``'l's`` is ``ls``), in
       ``READ_ONLY_COMMANDS`` and written bare (no path, no ``X=1`` before it), ``find`` without
-      ``-exec`` / ``-ok``; or ``git`` with a ``GIT_READ_ONLY`` subcommand and no ``-c`` /
-      ``--config-env`` / ``--exec-path`` (a config value can name a program to run).
+      ``-exec`` / ``-ok``.
 
-    Everything else is True: ``git ci``, ``sh -c ...``, ``perl5.36 -e ...``, ``gawk``, ``env -S``,
-    ``make``, ``./ship.sh``, a program this list does not know. Only the command position is
-    read, so ``grep -r exec src/`` and ``echo "use git here"`` stay False.
+    Everything else is True: ANY ``git`` command (``git status`` too: the repo's config can make
+    it run a program), ``sh -c ...``, ``perl5.36 -e ...``, ``gawk``, ``env -S``, ``make``,
+    ``./ship.sh``, a program this list does not know. Only the command position is read, so
+    ``grep -r exec src/`` and ``echo "use git here"`` stay False. A redirection's target is not
+    judged: writing a file, a git config included, is not a commit, and the git call that would
+    then use it is one here.
     Pure text: no I/O, it runs on the hook's caller."""
     if tool in OPAQUE_TOOLS:
         return True
@@ -560,7 +558,7 @@ def may_commit(tool: str, command: str) -> bool:
     start, program, i = True, "", 0
     while i < len(words):
         word = words[i]
-        if set(word) <= _OPERATOR_CHARS:
+        if word and set(word) <= _OPERATOR_CHARS:  # (an empty word is a quoted '' argument)
             if word in _SEPARATORS:
                 start = True
             elif word in _REDIRECTS:
@@ -569,12 +567,7 @@ def may_commit(tool: str, command: str) -> bool:
                 return True  # `<(`, `;>`...: not read here
         elif start:
             start, program = False, word
-            if word == "git":
-                j, opts = _git_options(words, i)
-                if (j >= len(words) or words[j] not in GIT_READ_ONLY
-                        or any(opt in _GIT_VALUE_OPTS for opt, _ in opts)):
-                    return True
-            elif word not in READ_ONLY_COMMANDS:
+            if word not in READ_ONLY_COMMANDS:
                 return True
         elif program == "find" and word in _FIND_RUNS:
             return True
@@ -2726,7 +2719,7 @@ class WeftAdapter:
             # "anon" is every id-less call's key: dropped only when it is the watch that was
             # begun with the before-picture just taken, never another running call's
             self._watch.pop("anon", None)
-        self._call_writes.pop(call_id, None)
+        self._call_writes.pop(pend.call_id if pend else call_id, None)  # (kept under the pending key)
         if pend:
             self._close_window(pend.call_id, drop=True)
             self.log(f"[{self.cfg.repo}] {name} {pend.call_id[:40]}: post_tool_call skipped, its capture is dropped")
@@ -3249,6 +3242,7 @@ class WeftAdapter:
             tips = self._tips(git_dir) if git_dir else {}
             writes = snap.get("writes") or []
             placed = snap.get("placed") or []
+            moves: List[Tuple[str, str, bool]] = []  # read everything first: see the late check below
             for wt, before in snap["heads"].items():
                 after = (git(wt, "rev-parse", "HEAD") or "").strip() or None
                 if not (before and after and after != before):
@@ -3273,6 +3267,11 @@ class WeftAdapter:
                         self.log(f"[{self.cfg.repo}] HEAD of {wt} moved to {after[:12]} during {tool}, not by "
                                  f"a commit of this call: not this session's worktree, no checkpoint")
                         continue
+                moves.append((wt, after, work))
+            if self._late_after(tool, call_id, "HEAD moves during it are"):
+                return  # the watchdog fired during the reads above: nothing of them is kept or posted
+            for wt, after, work in moves:
+                if wt in writes:
                     self.worktrees.setdefault(wt, None)
                 if work and after not in self.work_shas:
                     self.work_shas = (self.work_shas + [after])[-20:]
