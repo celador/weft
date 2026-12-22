@@ -1907,6 +1907,8 @@ class HookCall:
     undo: List[Callable[[], None]] = field(default_factory=list)
     # the key this call's before-picture is pending under (``anon-...`` when Hermes gave no id)
     pending_key: str = ""
+    # an enforce repo's "reported late" line was logged for this call (once, not per worktree)
+    late_noted: bool = False
 
 
 _HOOK_CALL: "contextvars.ContextVar[Optional[HookCall]]" = contextvars.ContextVar("weft_hook_call", default=None)
@@ -3006,10 +3008,11 @@ class WeftAdapter:
         return read_text(path) if os.path.exists(path) else None
 
     def _late_after(self, tool: str, call_id: str, what: str = "") -> bool:
-        """True (logged) when this ``post_tool_call`` passed its watchdog before the after-picture
-        was read. Hermes may have started the next tool call by now, so the picture can hold that
-        call's changes too: it is dropped, never reported as this call's. Called right after the
-        reads: a watchdog that fires later than that finds a picture taken before it.
+        """True (logged) when the after-picture must be dropped: this ``post_tool_call`` passed its
+        watchdog before the picture was read, and the repo is not one that reports it late (below).
+        Hermes may have started the next tool call by now, so the picture can hold that call's
+        changes too: it is dropped, never reported as this call's. Called right after the reads: a
+        watchdog that fires later than that finds a picture taken before it.
 
         An enforce repo keeps the call's changes (``what`` empty: an edit or a terminal diff) and
         reports them late: its coordinator checks the change and its gates refuse the commit or
@@ -3020,6 +3023,11 @@ class WeftAdapter:
         if not hook_late():
             return False
         if not what and self.cfg.mode == "enforce":
+            call = _HOOK_CALL.get()
+            if call is not None and call.late_noted:
+                return False  # one line per call, whatever number of worktrees it is asked for
+            if call is not None:
+                call.late_noted = True
             self.log(f"[{self.cfg.repo}] {tool} {call_id[:40]}: post_tool_call passed its watchdog before the "
                      "after-picture was read; its changes are reported late (an enforce repo: its gates "
                      "need them; the next call may have started)")
