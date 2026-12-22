@@ -88,9 +88,14 @@ COMPLETION_TOOLS = {"kanban_complete", "kanban_request_review"}
 GUARDED_TOOLS = EDIT_TOOLS | WATCH_TOOLS | COMPLETION_TOOLS
 # Hook calls the watchdog stopped waiting for that may still run at once; past it, hooks skip
 # Weft (fail open) until one finishes, so a stuck repo never piles up threads.
+# A trip-wire, not a bound on late hooks: while this many hooks are late, no new ``pre_tool_call``
+# gets a thread. Hooks that started before it tripped can still go late, and ``post_tool_call`` is
+# exempt (only it reports and closes what its pre hook opened). The bound is MAX_HOOK_THREADS.
 MAX_LATE_HOOKS = 4
 # Hook threads alive at once, late or not (``WeftRouter._guarded``): a slot is taken when the thread
-# starts and given back when its work and cleanup ended, so a stall cannot pile threads up.
+# starts and given back when its work and cleanup ended, so a stall cannot pile threads up. Not
+# lower: a hook can take seconds under load, and a slot bound near the number of busy chats would
+# skip Weft (refuse, in an enforce repo) for the next chat's hook when nothing is stuck.
 MAX_HOOK_THREADS = 16
 WATCHDOG_DEFAULT_S = 20.0
 WATCHDOG_MAX_S = 25.0   # under Hermes's 30 s ``plugins.hook_callback_timeout``
@@ -1837,6 +1842,8 @@ def hook_late() -> bool:
 def watchdog_seconds(value: Any) -> float:
     """``hook_watchdog_s`` as the router uses it: 0 (off) to ``WATCHDOG_MAX_S``; what is not a
     number is the default (a NaN would make ``Event.wait`` raise on every hook)."""
+    if isinstance(value, bool):  # JSON true is not "1 second" (as standalone.Settings.read)
+        return WATCHDOG_DEFAULT_S
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -2629,8 +2636,11 @@ class WeftAdapter:
         does not stay open (other sessions would leave that worktree's changes to this one for
         ``BUSY_STALE_S``). What the call changed goes unreported."""
         name = normalize_tool(tool_name)
+        if name not in GUARDED_TOOLS:
+            return  # nothing was captured for it; a call without an id must not touch another's
         pend = self._take_pending(name, call_id)
-        self._watch.pop(call_id or "anon", None)
+        if name in WATCH_TOOLS:  # ("anon" is every id-less terminal call's key: only one of them drops it)
+            self._watch.pop(call_id or "anon", None)
         self._call_writes.pop(call_id, None)
         if pend:
             self._close_window(pend.call_id, drop=True)
@@ -3638,9 +3648,13 @@ class WeftRouter:
         call = HookCall()
         a = args if isinstance(args, dict) else {}
         command = str(a.get("command") or a.get("code") or "")
-        # what an enforce repo can refuse: an edit, a kanban completion, a commit
+        # What an enforce repo can refuse: an edit, a kanban completion, a commit. A command or
+        # code that can run git at all counts as a commit here (`git ci`, `git co""mmit`, a
+        # script: quotes and backslashes are dropped before the match). Wider than the commit
+        # gate's own match on purpose: without a verdict the doubt goes against the call.
+        flat = re.sub(r"""["'\\]""", "", command)
         gated = (name in EDIT_TOOLS or name in COMPLETION_TOOLS
-                 or (name in WATCH_TOOLS and bool(re.search(r"\bcommit\b", command))))
+                 or (name in WATCH_TOOLS and bool(re.search(r"\b(?:git|commit)\b", flat))))
 
         def budgeted() -> Optional[dict]:
             # One budget for the whole hook call, whatever number of repos it fans out to.
@@ -3650,7 +3664,8 @@ class WeftRouter:
         def late() -> None:
             # The tool ran without waiting for this capture (or was refused), so what the hook
             # set up for the call is not a before-picture of it: drop it (snapshots, capture
-            # windows, HEAD watch), whatever key it was kept under.
+            # windows, HEAD watch), whatever key it was kept under. Runs on the hook's own
+            # thread after its work returned, so nothing is appended to ``undo`` meanwhile.
             undo, call.undo = call.undo, []
             for fn in undo:
                 try:
@@ -3658,7 +3673,7 @@ class WeftRouter:
                 except Exception as err:
                     self.log(f"pre_tool_call {name} {call_id[:40]}: dropping a late capture failed: {err!r}")
 
-        def unanswered(why: str) -> Optional[dict]:
+        def unanswered(why: str, late: bool = False) -> Optional[dict]:
             # No verdict in time. Advise repos fail open. A call an enforce repo could have
             # refused fails CLOSED instead: the check it did not wait for may be a block. Which
             # repos the call touches is known once the hook resolved them (``call.enforce``);
@@ -3669,9 +3684,9 @@ class WeftRouter:
             if not enforce:
                 return None
             return {"action": "block", "message": (
-                f"[weft] {name} was not run: Weft could not finish its enforce-mode check in time "
-                f"({why}), so the call is refused instead of running unchecked. Nothing is wrong "
-                "with the call itself; retry it in a moment.")}
+                f"[weft] {name} was not run: {why}, and this repo is in enforce mode, so the call "
+                "is refused instead of running unchecked. Nothing is wrong with the call itself. "
+                "Retry it shortly; it stays refused until Weft's earlier checks have finished.")}
 
         return self._guarded("pre_tool_call", f"{name} {call_id[:40]}", budgeted, call=call,
                              on_late=late, unanswered=unanswered)
@@ -3718,7 +3733,7 @@ class WeftRouter:
 
     def _guarded(self, hook: str, what: str, fn: Callable[[], Any], call: Optional[HookCall] = None,
                  on_late: Optional[Callable[[], None]] = None,
-                 unanswered: Optional[Callable[[str], Any]] = None, late_cap: bool = True) -> Any:
+                 unanswered: Optional[Callable[..., Any]] = None, late_cap: bool = True) -> Any:
         """Run one hook's work on its own thread and wait at most ``hook_watchdog_s`` for it.
 
         Hermes fails ``pre_tool_call`` CLOSED when a callback passes ``plugins.hook_callback_timeout``
@@ -3727,7 +3742,7 @@ class WeftRouter:
         waits; this bounds everything else too (file reads, lock waits, CPU starved by parallel
         chats).
 
-        Past the watchdog the hook returns ``unanswered("...")`` (None = fail open: the tool
+        Past the watchdog the hook returns ``unanswered("...", late=True)`` (None = fail open: the tool
         runs; a block for a call an enforce repo could have refused), ``call.late`` is set so the
         work still going keeps and reports nothing it had not read yet, and ``on_late`` runs when
         that work ends. A late hook's slot is given back only after that cleanup.
@@ -3752,7 +3767,7 @@ class WeftRouter:
                 self._skip_logged_at = now
                 self.log(f"{hook} {what}: skipped, {late} earlier hook call(s) still running past the "
                          f"{limit:g}s watchdog, {running} hook thread(s) alive (logged once a minute)")
-            return unanswered(f"{late} earlier Weft hook call(s) are still running") if unanswered else None
+            return unanswered("Weft is busy checking other tool calls") if unanswered else None
         started = time.monotonic()
         state: Dict[str, Any] = {"done": False, "late": False, "value": None}
         gate = threading.Lock()
@@ -3795,7 +3810,7 @@ class WeftRouter:
             with self._late_lock:
                 self._running -= 1
             self.log(f"{hook} {what}: could not start the hook thread ({err}); skipped")
-            return unanswered("no thread for the Weft hook") if unanswered else None
+            return unanswered("Weft is busy checking other tool calls") if unanswered else None
         done.wait(limit)
         with gate:
             if state["done"]:
@@ -3804,7 +3819,7 @@ class WeftRouter:
             state["late"] = True
             with self._late_lock:
                 self._late += 1
-        answer = unanswered(f"still running after {limit:g} s") if unanswered else None
+        answer = unanswered("Weft's check of this call did not finish in time", late=True) if unanswered else None
         if hook == "pre_tool_call":
             outcome = ("the call is refused (an enforce repo: fail closed)" if answer
                        else "the tool runs without waiting (fail open), its Weft capture is dropped")
@@ -3851,10 +3866,10 @@ class WeftRouter:
 
     def post_tool_call(self, **kw: Any) -> None:
         name, call_id = normalize_tool(kw.get("tool_name")), str(kw.get("tool_call_id") or "")
-        def unanswered(why: str) -> None:
+        def unanswered(why: str, late: bool = False) -> None:
             # No thread for this hook (``MAX_HOOK_THREADS`` alive): the call ran, but nothing
             # will diff it. Close what its pre hook opened, off this thread.
-            if why.startswith("still running"):
+            if late or name not in GUARDED_TOOLS:
                 return
 
             def drop() -> None:

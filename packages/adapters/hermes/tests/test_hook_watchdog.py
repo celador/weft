@@ -216,7 +216,8 @@ class ReviewFindingTests(WatchdogCase):
         out = self.edit(r, self.alpha / "src" / "a.md")
         self.assertLess(time.monotonic() - t0, 1.5)
         self.assertEqual((out or {}).get("action"), "block", "the unchecked edit must not run")
-        self.assertIn("retry it in a moment", out["message"])
+        self.assertIn("Retry it shortly", out["message"])
+        self.assertNotIn("hook", out["message"], "plain words for the agent, no adapter internals")
         self.assertIn("the call is refused (an enforce repo: fail closed)", self.log_text())
         self.release.set()
         self.assertTrue(self.settle())
@@ -230,8 +231,15 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual((commit or {}).get("action"), "block")
         done = r.pre_tool_call(tool_name="kanban_complete", args={}, tool_call_id="k1")
         self.assertEqual((done or {}).get("action"), "block")
+        for i, spelt in enumerate(("git ci -qm x", 'git co""mmit -qm x', "g\\it commit -qm x", "'git' -c a.b=c ci")):
+            out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
+                                  tool_call_id=f"g2{i}")
+            self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
+        code = r.pre_tool_call(tool_name="execute_code", args={"code": "import subprocess; subprocess.run(['git', 'ci'])"},
+                               tool_call_id="x1")
+        self.assertEqual((code or {}).get("action"), "block")
         self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && ls"},
-                                          tool_call_id="t1"), "enforce never refuses a plain command")
+                                          tool_call_id="t1"), "enforce never refuses a command with no git in it")
 
     def test_advise_repos_still_fail_open(self):
         r = self.make_router(hook_watchdog_s=0.2)
@@ -262,7 +270,8 @@ class ReviewFindingTests(WatchdogCase):
     def test_a_nan_watchdog_is_the_default_not_a_crash_on_every_hook(self):
         path = self.tmp / "hermes-adapter.json"
         base = '{"url": "http://fake", "agents": {"test": {"agent": "hermes-test", "tokens": {"alpha": "ta"}}}'
-        for raw, want in (("NaN", 20.0), ("Infinity", 25.0), ("-Infinity", 0.0), ('"x"', 20.0)):
+        for raw, want in (("NaN", 20.0), ("Infinity", 25.0), ("-Infinity", 0.0), ('"x"', 20.0),
+                          ("true", 20.0), ("false", 20.0), ("null", 20.0)):
             path.write_text(base + ', "hook_watchdog_s": ' + raw + "}")  # json.loads takes a bare NaN
             self.assertEqual(legacy_config.load(path, "test").hook_watchdog_s, want, raw)
         st = standalone.Settings.read(lambda k, d=None: {"hook_watchdog_s": float("nan")}.get(k, d))
@@ -297,7 +306,13 @@ class ReviewFindingTests(WatchdogCase):
             t.join(5)
         peak.append((r._running, r._late, sum(t.name == "weft-pre_tool_call" for t in threading.enumerate())))
         self.assertEqual(max(p[0] for p in peak), MAX_HOOK_THREADS, "the bound was reached, so the burst was real")
+        # MAX_LATE_HOOKS is a trip-wire for NEW pre hooks, not a bound on late ones: these all
+        # started before any was late, so all of them may go late. The slots are the bound.
         self.assertLessEqual(max(p[1] for p in peak), MAX_HOOK_THREADS)
+        self.assertGreater(max(p[1] for p in peak), MAX_LATE_HOOKS, "(which this burst shows)")
+        t0 = time.monotonic()
+        self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": "ls"}, tool_call_id="after"))
+        self.assertLess(time.monotonic() - t0, 0.1, "and once tripped, a new pre hook gets no thread")
         self.assertLessEqual(max(p[2] for p in peak), MAX_HOOK_THREADS, "no thread beyond the slots")
         self.assertIn("skipped", self.log_text())
         self.release.set()
@@ -355,6 +370,17 @@ class ReviewFindingTests(WatchdogCase):
             self.assertTrue(self.settle(lambda r: not any(w[-1] == "e1" for act in a.activity.values()
                                                           for w in act["edits"])), "no window left open")
             self.assertTrue(self.settle(lambda r: "post_tool_call skipped" in self.log_text()))
+            # another, id-less terminal call is mid-run: an id-less post of some other tool that
+            # finds no thread must leave its HEAD watch alone
+            a._watch["anon"] = {"heads": {}}
+            r.post_tool_call(tool_name="web_search", args={}, tool_call_id="")
+            r.post_tool_call(tool_name="write_file", args={}, tool_call_id="")
+            done = threading.Event()
+            r._cleanup(done.set)
+            self.assertTrue(done.wait(5), "the cleanup worker got through what was queued")
+            self.assertIn("anon", a._watch)
+            r.post_tool_call(tool_name="terminal", args={}, tool_call_id="")
+            self.assertTrue(self.settle(lambda r: "anon" not in a._watch), "its own post does drop it")
         finally:
             with r._late_lock:
                 r._running -= MAX_HOOK_THREADS

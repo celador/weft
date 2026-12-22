@@ -167,20 +167,23 @@ both tool hooks run their work on a thread the router waits on for at most `hook
 (plugin setting, default 20 s, 0-25; 0 = off; a value that is not a number, NaN included, is the
 default). Past it the tool runs (fail open), the log says `still running after the 20s watchdog`,
 and when the late capture ends it is dropped, so it is never diffed against a tool run it did not
-precede. That holds for a call Hermes gave no id too, and for the after-call hook: a
-`post_tool_call` that passes the watchdog reports only what it had read by then, because Hermes
-may already be running the next tool call (cost: that call's changes or HEAD move go unreported,
-logged as `passed its watchdog before the after-picture was read`).
+precede. That holds for a call Hermes gave no id too, and for the after-call hook: when a
+`post_tool_call` passes the watchdog before it has read the after-picture, that picture is dropped
+whole and nothing is reported for the call, because Hermes may already be running the next tool
+call (cost: that call's changes and HEAD move go unreported, logged as `passed its watchdog before
+the after-picture was read`).
 
 Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
-check did not answer within the watchdog is refused with a "retry it in a moment" message, not
-run unchecked. Which repos a call touches is known once the hook resolved them; before that (and
+check did not answer within the watchdog is refused, not run unchecked; the message says to retry
+shortly and that it stays refused until Weft's earlier checks have finished. Any `terminal` /
+`execute_code` call that can run git counts as a commit here (`git ci`, a quoted spelling). Which repos a call touches is known once the hook resolved them; before that (and
 for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
-calls enforce never refuses (a plain `terminal` command), always fail open.
+calls enforce never refuses (a `terminal` command with no git in it), always fail open.
 
 Hook threads are bounded when they start: at most 16 are alive at once (a slot is taken at the
 start and given back when the hook's work and cleanup ended), and while 4 hooks are late no new
-`pre_tool_call` gets a thread (logged once a minute). `post_tool_call` is not held back by late
+`pre_tool_call` gets a thread (logged once a minute). The 4 is a trip-wire, not a bound on late
+hooks: hooks already started when it trips can still go late, up to the 16. `post_tool_call` is not held back by late
 hooks, since only it reports and closes what its pre hook opened; if it finds no thread at all,
 the call's before-picture and capture window are dropped so they do not stay open. Other sessions' status files
 (`~/.cache/weft-hermes/status/`, one per session the machine ever ran) are parsed once per change
