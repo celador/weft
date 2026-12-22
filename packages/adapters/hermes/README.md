@@ -158,6 +158,45 @@ always runs `git status`, and a file whose ctime predates the call is never repo
 change. Cost of the cut: an edit an opaque call makes in a worktree that was cut goes unreported (the
 same as for a worktree the adapter never knew).
 
+**Hook watchdog (0.4.4).** The budget above only clamps git and gateway waits; on 2026-12-21 three
+chats running opaque `execute_code` calls at once (19 worktrees in one repo) still pushed one hook
+past 30 s, and Hermes then refused every tool call of every chat for a minute, `web_search`
+included. Now a tool Weft has nothing to capture or gate (anything but `write_file`, `patch`,
+`terminal`, `execute_code` and the kanban completion tools) returns from the hook at once, and
+both tool hooks run their work on a thread the router waits on for at most `hook_watchdog_s`
+(plugin setting, default 20 s, 0-25; 0 = off; a value that is not a number, NaN included, is the
+default). Past it the tool runs (fail open), the log says `still running after the 20s watchdog`,
+and when the late capture ends it is dropped, so it is never diffed against a tool run it did not
+precede. That holds for a call Hermes gave no id too, and for the after-call hook: when a
+`post_tool_call` passes the watchdog before it has read the after-picture, that picture is dropped
+whole and nothing is reported for the call, because Hermes may already be running the next tool
+call (cost: that call's changes and HEAD move go unreported, logged as `passed its watchdog before
+the after-picture was read`).
+
+Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
+check did not answer within the watchdog is refused, not run unchecked; the message says to retry
+shortly and that it stays refused until Weft's earlier checks have finished. What counts as a
+commit here is an allowlist, since without a verdict the doubt goes against the call: a
+`terminal` call is not one only when every command in it is a program known to run no other
+program (`ls`, `cat`, `grep`, `find` without `-exec`...), written bare on one line without `$`
+or a backtick. Every `execute_code` call and everything else counts as a commit: any `git`
+command (`git status` too, since a pager, an external diff or an alias from the repo's config
+can make it run a program), `sh -c ...`, an interpreter, `make`, a script, a program the list
+does not know. Cost: in an enforce repo, an unlisted but
+harmless command whose check is late is refused too, with the same retry message. An
+error in the hook (as opposed to a late answer) still fails open, as every adapter error does. Which repos a call touches is known once the hook resolved them; before that (and
+for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
+calls that cannot commit (`ls`, `cat notes.md`, `grep -r commit src/`), always fail open.
+
+Hook threads are bounded when they start: at most 16 are alive at once (a slot is taken at the
+start and given back when the hook's work and cleanup ended), and while 4 hooks are late no new
+`pre_tool_call` gets a thread (logged once a minute). The 4 is a trip-wire, not a bound on late
+hooks: hooks already started when it trips can still go late, up to the 16. `post_tool_call` is not held back by late
+hooks, since only it reports and closes what its pre hook opened; if it finds no thread at all,
+the call's before-picture and capture window are dropped so they do not stay open. Other sessions' status files
+(`~/.cache/weft-hermes/status/`, one per session the machine ever ran) are parsed once per change
+instead of on every check, and files too old to matter are not opened.
+
 Kanban worktrees join the Claude Code adapter: on `on_kanban_worker_spawned` the plugin checks
 whether the worker's workspace is a linked git worktree of a checkout with `.weft/claude.json`
 and, if so, runs that checkout's adapter (`.weft/bin/weft install --dir <worktree> --task

@@ -47,6 +47,18 @@ def is_trusted(url: str, extra: List[str]) -> bool:
     return u in {norm_url(x) for x in extra}
 
 
+def clamp_seconds(value: Any, default: float, low: float, high: float) -> float:
+    """A seconds setting from a config: ``value`` clamped to ``low``..``high``. ``default`` for
+    what is not a number: None, a blank, a boolean (JSON ``true`` is not one second), text that
+    does not parse, and NaN (min/max would pass it through). The one parser of such settings, for
+    the plugin settings here and the adapter-config file (``adapter.watchdog_seconds``)."""
+    try:
+        v = float(value) if not isinstance(value, bool) and value not in ("", None) else default
+    except (TypeError, ValueError, OverflowError):  # (a JSON integer too large for a float)
+        v = default
+    return min(max(v, low), high) if v == v else default
+
+
 @dataclass
 class Settings:
     enabled: bool = True
@@ -58,6 +70,7 @@ class Settings:
     trusted_gateways: List[str] = field(default_factory=list)
     analyzer: str = ""
     capture_budget_s: float = 8.0
+    hook_watchdog_s: float = 20.0
 
     @staticmethod
     def read(get: Callable[[str, Any], Any]) -> "Settings":
@@ -72,12 +85,7 @@ class Settings:
             return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, (list, tuple)) else []
 
         def seconds(key: str, default: float, low: float, high: float) -> float:
-            v = get(key, default)
-            try:
-                v = float(v) if not isinstance(v, bool) and v not in ("", None) else default
-            except (TypeError, ValueError):
-                v = default
-            return min(max(v, low), high) if v == v else default
+            return clamp_seconds(get(key, default), default, low, high)
 
         mode = text("mode").lower()
         enabled = get("enabled", True)
@@ -85,7 +93,8 @@ class Settings:
             enabled=enabled is not False, mode=mode if mode in ("advise", "enforce") else "advise",
             project_dirs=items("project_dirs"), gateway_url=norm_url(text("gateway_url")),
             repo=text("repo"), agent=text("agent"), trusted_gateways=items("trusted_gateways"),
-            analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0))
+            analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0),
+            hook_watchdog_s=seconds("hook_watchdog_s", 20.0, 0.0, 25.0))
 
 
 def _read_text(path: str, limit: int = 8192) -> Optional[str]:
