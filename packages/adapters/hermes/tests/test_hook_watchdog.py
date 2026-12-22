@@ -450,7 +450,8 @@ class ReviewFindingTests(WatchdogCase):
         self.assertTrue(self.settle())
         self.assertTrue(a.flush(5))
         self.assertEqual(len(a.client.submits("commit")), 1, "the terminal change reaches the coordinator")
-        self.assertIn("its changes are reported late (an enforce repo", self.log_text())
+        self.assertEqual(self.log_text().count("its changes are reported late (an enforce repo"), 1,
+                         "logged once for the call, not once per place that asks")
 
     def test_a_post_that_goes_late_while_reading_heads_posts_no_checkpoint(self):
         r = self.make_router(hook_watchdog_s=5.0)
@@ -478,6 +479,29 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual(a.work_shas, [], "the HEAD move is not recorded as this call's")
         self.assertFalse([s for s in a.client.submits("commit") if s[3].get("kind") == "checkpoint"],
                          "and no checkpoint is posted")
+        self.assertIn("HEAD moves during it are not reported", self.log_text())
+
+    def test_a_late_head_move_is_dropped_in_an_enforce_repo_too(self):
+        # Changes are reported late in an enforce repo; a checkpoint names one commit as this
+        # call's, so a HEAD read after the watchdog is dropped in every mode.
+        r = self.make_router(hook_watchdog_s=5.0, modes={"alpha": "enforce"})
+        a = r.adapter_for("alpha", "")
+        before = weft_adapter.git(str(self.wt), "rev-parse", "HEAD").strip()
+        (self.wt / "src" / "c.md").write_text("c\n")
+        commit_all(self.wt)
+        a.worktrees[str(self.wt)] = None
+        a._watch["h1"] = {"t": time.time(), "tips": {}, "heads": {str(self.wt): before}, "writes": [],
+                          "placed": [], "pull": False, "owner": ""}
+        call = weft_adapter.HookCall()
+        call.late.set()
+        token = weft_adapter._HOOK_CALL.set(call)
+        try:
+            a.watch_end("h1", "terminal")
+        finally:
+            weft_adapter._HOOK_CALL.reset(token)
+        self.assertTrue(a.flush(5))
+        self.assertEqual(a.work_shas, [])
+        self.assertFalse([s for s in a.client.submits("commit") if s[3].get("kind") == "checkpoint"])
         self.assertIn("HEAD moves during it are not reported", self.log_text())
 
     # -- a call without an id -----------------------------------------------------------------
