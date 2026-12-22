@@ -422,6 +422,36 @@ class ReviewFindingTests(WatchdogCase):
         self.assertEqual(a.client.submits("commit"), [], "never reported as the first call's change")
         self.assertIn("passed its watchdog before the after-picture was read", self.log_text())
 
+    def test_a_late_post_tool_call_in_an_enforce_repo_still_reports_the_edit(self):
+        # Dropped, the coordinator never sees the change and its gates cannot refuse what follows.
+        r = self.make_router(hook_watchdog_s=0.3, modes={"alpha": "enforce"})
+        path = self.alpha / "src" / "a.md"
+        self.assertIsNone(self.edit(r, path, "e1"))
+        a = r.adapter_for("alpha", "")
+        self.stall_method(a, "_current")  # the after-picture read is stuck past the watchdog
+        path.write_text("two\n")
+        r.post_tool_call(tool_name="write_file", args={}, tool_call_id="e1")
+        self.release.set()
+        self.assertTrue(self.settle())
+        self.assertTrue(a.flush(5))
+        self.assertEqual(len(a.client.submits("commit")), 1, "the enforce coordinator gets the change")
+        self.assertIn("its changes are reported late (an enforce repo", self.log_text())
+
+    def test_a_late_terminal_post_in_an_enforce_repo_still_reports_its_changes(self):
+        r = self.make_router(hook_watchdog_s=0.3, modes={"alpha": "enforce"})
+        a = r.adapter_for("alpha", "")
+        path = self.alpha / "src" / "a.md"
+        args = {"command": f"echo two > {path}", "workdir": str(self.alpha)}
+        self.assertIsNone(r.pre_tool_call(tool_name="terminal", args=args, tool_call_id="t1"))
+        path.write_text("two\n")
+        self.stall_method(a, "_close_window")  # the post hook is stuck before its after-picture
+        r.post_tool_call(tool_name="terminal", args=args, tool_call_id="t1")
+        self.release.set()
+        self.assertTrue(self.settle())
+        self.assertTrue(a.flush(5))
+        self.assertEqual(len(a.client.submits("commit")), 1, "the terminal change reaches the coordinator")
+        self.assertIn("its changes are reported late (an enforce repo", self.log_text())
+
     def test_a_post_that_goes_late_while_reading_heads_posts_no_checkpoint(self):
         r = self.make_router(hook_watchdog_s=5.0)
         a = r.adapter_for("alpha", "")

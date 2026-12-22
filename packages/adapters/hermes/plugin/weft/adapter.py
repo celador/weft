@@ -76,7 +76,7 @@ except ImportError:  # pragma: no cover
 
 _land.TIMEOUT_CLAMP = clamp_timeout  # git calls in land.py respect a hook's time budget too
 
-ADAPTER_VERSION = "0.4.4"
+ADAPTER_VERSION = "0.4.5"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
@@ -3005,15 +3005,27 @@ class WeftAdapter:
     def _current(path: str) -> Optional[str]:
         return read_text(path) if os.path.exists(path) else None
 
-    def _late_after(self, tool: str, call_id: str, what: str = "its changes are") -> bool:
+    def _late_after(self, tool: str, call_id: str, what: str = "") -> bool:
         """True (logged) when this ``post_tool_call`` passed its watchdog before the after-picture
         was read. Hermes may have started the next tool call by now, so the picture can hold that
         call's changes too: it is dropped, never reported as this call's. Called right after the
-        reads: a watchdog that fires later than that finds a picture taken before it."""
+        reads: a watchdog that fires later than that finds a picture taken before it.
+
+        An enforce repo keeps the call's changes (``what`` empty: an edit or a terminal diff) and
+        reports them late: its coordinator checks the change and its gates refuse the commit or
+        completion that follows on what was reported, so a dropped report is an unchecked change.
+        The picture may then hold lines of the session's next call as well; they belong to the
+        same change, and that call reports them again from its own before-picture. HEAD moves
+        (``what`` given) are dropped in every mode: a checkpoint names one commit as this call's."""
         if not hook_late():
             return False
+        if not what and self.cfg.mode == "enforce":
+            self.log(f"[{self.cfg.repo}] {tool} {call_id[:40]}: post_tool_call passed its watchdog before the "
+                     "after-picture was read; its changes are reported late (an enforce repo: its gates "
+                     "need them; the next call may have started)")
+            return False
         self.log(f"[{self.cfg.repo}] {tool} {call_id[:40]}: post_tool_call passed its watchdog before the "
-                 f"after-picture was read; {what} not reported (the next call may have started)")
+                 f"after-picture was read; {what or 'its changes are'} not reported (the next call may have started)")
         return True
 
     def _commit_changes(self, changes: List[Tuple[Target, Optional[str], Optional[str]]], tool: str,
