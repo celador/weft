@@ -171,7 +171,10 @@ precede. That holds for a call Hermes gave no id too, and for the after-call hoo
 `post_tool_call` passes the watchdog before it has read the after-picture, that picture is dropped
 whole and nothing is reported for the call, because Hermes may already be running the next tool
 call (cost: that call's changes and HEAD move go unreported, logged as `passed its watchdog before
-the after-picture was read`).
+the after-picture was read`). In an enforce repo the call's changes are reported late instead
+(0.4.5): the coordinator's gates refuse the next commit or completion on what was reported, so a
+dropped report would be an unchecked change. Lines the next call wrote meanwhile may be in that
+report; they belong to the same change. The HEAD move is still dropped.
 
 Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
 check did not answer within the watchdog is refused, not run unchecked; the message says to retry
