@@ -252,7 +252,9 @@ def git(repo_dir: Any, *args: str, timeout: float = 10.0) -> Optional[str]:
     if timeout <= 0:
         return None
     try:
-        out = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, text=True, timeout=timeout)
+        # GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
+        out = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, text=True, timeout=timeout,
+                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
         return out.stdout if out.returncode == 0 else None
     except Exception:
         return None
@@ -298,7 +300,8 @@ def is_ancestor(git_dir: Any, sha: str, tip: str) -> bool:
         return False
     try:
         return subprocess.run(["git", "-C", str(git_dir), "merge-base", "--is-ancestor", sha, tip],
-                              capture_output=True, timeout=timeout).returncode == 0
+                              capture_output=True, timeout=timeout,
+                              env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).returncode == 0
     except Exception:
         return False
 

@@ -48,7 +48,8 @@ export class Watcher {
 
   private git(args: string[]): string | undefined {
     try {
-      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+      // GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
+      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     } catch {
       return undefined;
     }

@@ -98,7 +98,8 @@ def tracks_weft_dir(main: str) -> bool:
     repo's own content (a clone) is not the user's choice and is never run."""
     try:
         out = subprocess.run(["git", "-C", main, "ls-files", "--", ".weft"], capture_output=True, text=True,
-                             timeout=10, stdin=subprocess.DEVNULL)
+                             timeout=10, stdin=subprocess.DEVNULL,
+                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
     except (OSError, subprocess.SubprocessError):
         return True
     return out.returncode != 0 or bool(out.stdout.strip())

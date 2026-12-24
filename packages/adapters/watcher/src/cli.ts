@@ -92,7 +92,7 @@ async function run(args: string[]): Promise<number> {
 async function scan(): Promise<number> {
   const loaded = loadOrDie();
   const w = new Watcher(host, loaded);
-  const entries = execFileSync("git", ["-C", loaded.root, "status", "--porcelain", "-z", "--untracked-files=all"], { encoding: "utf8" }).split("\0");
+  const entries = execFileSync("git", ["-C", loaded.root, "status", "--porcelain", "-z", "--untracked-files=all"], { encoding: "utf8", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } }).split("\0");
   const changed: string[] = [];
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;

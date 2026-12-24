@@ -223,7 +223,8 @@ def _git_tracks(checkout: str, rel: str) -> bool:
         return True
     try:
         out = subprocess.run(["git", "-C", checkout, "ls-files", "--", rel], capture_output=True, text=True,
-                             timeout=timeout, stdin=subprocess.DEVNULL)
+                             timeout=timeout, stdin=subprocess.DEVNULL,
+                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
     except (OSError, subprocess.SubprocessError):
         return True
     return out.returncode != 0 or bool(out.stdout.strip())
@@ -1545,8 +1546,9 @@ def git(worktree: str, *args: str, timeout: float = 3.0) -> Optional[str]:
     if timeout <= 0:
         return None
     try:
+        # GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
         out = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True,
-                             timeout=timeout)
+                             timeout=timeout, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
         return out.stdout if out.returncode == 0 else None
     except Exception:
         return None

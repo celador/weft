@@ -168,7 +168,8 @@ export class ClaudeAdapter {
 
   git(args: string[]): string | undefined {
     try {
-      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+      // GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
+      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     } catch {
       return undefined;
     }
@@ -182,7 +183,7 @@ export class ClaudeAdapter {
     // `rev-parse --verify -q` exits 1 only when HEAD names no commit yet (an unborn branch): nothing is
     // in HEAD. Any other failure (128: lock, safe.directory, not a repository) is unknown, not absent.
     try {
-      execFileSync("git", ["-C", this.root, "rev-parse", "--verify", "-q", "HEAD"], { stdio: "ignore", timeout: 5000 });
+      execFileSync("git", ["-C", this.root, "rev-parse", "--verify", "-q", "HEAD"], { stdio: "ignore", timeout: 5000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     } catch (err) {
       return (err as { status?: number }).status === 1 ? null : undefined;
     }

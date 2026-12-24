@@ -143,7 +143,8 @@ export class CodexAdapter {
 
   git(args: string[]): string | undefined {
     try {
-      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+      // GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
+      return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     } catch {
       return undefined;
     }
@@ -183,7 +184,7 @@ export class CodexAdapter {
   private headText(rel: string): string | null | undefined {
     // `rev-parse --verify -q` exits 1 only when HEAD names no commit yet (an unborn branch).
     try {
-      execFileSync("git", ["-C", this.root, "rev-parse", "--verify", "-q", "HEAD"], { stdio: "ignore", timeout: 5000 });
+      execFileSync("git", ["-C", this.root, "rev-parse", "--verify", "-q", "HEAD"], { stdio: "ignore", timeout: 5000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     } catch (err) {
       return (err as { status?: number }).status === 1 ? null : undefined;
     }
