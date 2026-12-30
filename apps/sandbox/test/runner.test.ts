@@ -1,12 +1,12 @@
 // RunController (the DO's logic) driving a local child_process container that runs the real
 // image/agent-run.mjs: cold vs warm start timings, R2 log chunks, completion, secrets hygiene.
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { RunController, type RunStatus } from "../src/runner";
-import type { RunRequest } from "../src/spec";
+import { redact, redactValue, type RunRequest } from "../src/spec";
 import { LocalContainer, MemoryKV, MemorySink, commitMessage, forkHead, trunkAndFork } from "./helpers";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -15,7 +15,7 @@ const CHANGE = "I" + "cd".repeat(20);
 const GIT_TOKEN = "art_v1_" + "9".repeat(40);
 const WEFT_TOKEN = "wcp_secret_agent_token_abcdef";
 
-async function controller(container = new LocalContainer()) {
+async function controller(container = new LocalContainer(), maxChunkBytes = 64) {
   const kv = new MemoryKV();
   const sink = new MemorySink();
   const work = await mkdtemp(join(tmpdir(), "weft-ctr-"));
@@ -32,7 +32,7 @@ async function controller(container = new LocalContainer()) {
     prepare: async (p) => void prepared.push(p),
     report: async (url, status) => void reports.push({ url, status }),
     sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))),
-    maxChunkBytes: 64,
+    maxChunkBytes,
   });
   return { c, kv, sink, work, prepared, reports, container };
 }
@@ -146,5 +146,76 @@ describe("RunController", () => {
     await container.destroy();
     expect(await c.tick()).toBeNull();
     expect((await c.status())?.state).toBe("lost");
+  });
+
+  // t_6cba0ad0: redacting the serialized result ate the backslash of `\"` and the run stayed `running`.
+  it("finishes a run whose patch has an Authorization header in a string, with the token masked", async () => {
+    const { c, sink } = await controller(new LocalContainer(), 512 * 1024);
+    const patch = '+  const h = "Authorization: Bearer test-token";\n+  curl("-H \\"authorization: basic dGVzdDp0b2tlbg==\\"");\n';
+    const line = JSON.stringify({ weft_job: { job: "rebase", status: "up_to_date", patch } });
+    await c.start({ run: "run-auth", repo: "r", task: "t", change: CHANGE, agent: "a", harness: "script", command: ["node", "-e", "console.log(process.argv[1])", line], weft: { url: "https://weft.example", token: WEFT_TOKEN } });
+    await c.boot();
+    const done = await untilDone(c);
+    expect(done).toMatchObject({ state: "succeeded", result: { state: "succeeded", outcome: { weft_job: { status: "up_to_date" } } } });
+    const got = (done.result as { outcome: { weft_job: { patch: string } } }).outcome.weft_job.patch;
+    expect(got).toContain('+  const h = "Authorization: Bearer ***";\n');
+    expect(got).toContain("authorization: basic ***");
+    expect(JSON.parse(sink.objects.get("runs/run-auth/status.json")!)).toMatchObject({ state: "succeeded" });
+    // The shipped logs are text, but their JSON lines still parse.
+    expect(JSON.parse(sink.stream("runs/run-auth/agent.stdout.log/")).weft_job.status).toBe("up_to_date");
+    for (const l of sink.stream("runs/run-auth/runner.log/").trim().split("\n")) JSON.parse(l);
+    expect(JSON.stringify(done) + sink.all()).not.toMatch(/test-token|dGVzdDp0/);
+  });
+
+  it("ends the run as failed with the reason when its result cannot be read", async () => {
+    const { c, kv, sink, work } = await controller();
+    await c.start({ run: "run-bad", repo: "r", task: "t", change: CHANGE, agent: "a", harness: "script", command: ["sleep", "30"] });
+    await c.boot();
+    await writeFile(join(work, "runs", "run-bad", "result.json"), '{"state":"succ');
+    expect(await c.tick()).toBeGreaterThan(0); // could be half-written: retried first
+    expect((await c.status())?.state).toBe("running");
+    const done = await untilDone(c);
+    expect(done.state).toBe("failed");
+    expect(done.error).toMatch(/^reading the run's result failed 10 times: .*JSON/);
+    expect(done.timings.finished_at).toEqual(expect.any(Number));
+    expect(JSON.parse(sink.objects.get("runs/run-bad/status.json")!)).toMatchObject({ state: "failed", error: done.error });
+    expect(kv.m.size).toBe(1);
+  });
+
+  it("a storage error while shipping logs is retried; a lasting one fails the run without leaking tokens", async () => {
+    const a = await controller();
+    const put = a.sink.put.bind(a.sink);
+    let fails = 2;
+    a.sink.put = async (k, v) => (k.includes("agent.stdout.log") && fails-- > 0 ? Promise.reject(new Error("R2 hiccup")) : put(k, v));
+    await a.c.start({ run: "run-r2", repo: "r", task: "t", change: CHANGE, agent: "a", harness: "script", command: ["echo", "hi"] });
+    await a.c.boot();
+    expect((await untilDone(a.c)).state).toBe("succeeded");
+    expect(a.sink.stream("runs/run-r2/agent.stdout.log/")).toBe("hi\n");
+
+    const b = await controller();
+    const putB = b.sink.put.bind(b.sink);
+    b.sink.put = async (k, v) => (k.includes("agent.stdout.log") ? Promise.reject(new Error(`R2 down ${WEFT_TOKEN}`)) : putB(k, v));
+    await b.c.start({ run: "run-r3", repo: "r", task: "t", change: CHANGE, agent: "a", harness: "script", command: ["echo", "hi"], weft: { url: "https://weft.example", token: WEFT_TOKEN } });
+    await b.c.boot();
+    const done = await untilDone(b.c);
+    expect(done).toMatchObject({ state: "failed", error: "reading the run's result failed 10 times: R2 down ***" });
+  });
+});
+
+describe("redaction", () => {
+  it("redactValue masks strings and keys anywhere in a value and keeps the rest", () => {
+    const secret = "wcp_known_secret";
+    const v = { n: 1, t: true, z: null, a: ['x "Authorization: Bearer abc.def" y', { [`k-${secret}`]: secret }], sk: "sk-ant-" + "a".repeat(20), art: `art_v1_${"0".repeat(40)}?expires=1` };
+    expect(redactValue(v, [secret, undefined])).toEqual({ n: 1, t: true, z: null, a: ['x "Authorization: Bearer ***" y', { "k-***": "***" }], sk: "sk-***", art: "art_v1_***" });
+  });
+
+  it("redact keeps JSON text valid whatever follows the token", () => {
+    for (const s of ['"Authorization: Bearer tok-123"', "Authorization: Bearer tok-123\\", 'a \\"Authorization: Bearer tok-123\\" b', "Authorization: Bearer tok-123\nnext", "'Authorization: Basic tok-123'", 'Authorization: Bearer "tok']) {
+      for (const text of [JSON.stringify({ s }), JSON.stringify(JSON.stringify({ s }))]) {
+        const out = redact(text);
+        expect(() => JSON.parse(out), out).not.toThrow();
+        expect(out).not.toContain("tok-123");
+      }
+    }
   });
 });

@@ -46,10 +46,21 @@ function now() {
   return Date.now();
 }
 
+// The token stops before the backslashes of an escaped quote (`\"`), so redacting JSON text keeps it valid.
+const AUTH_HEADER = /(authorization:\s*(bearer|basic)\s+)(?:[^\s"'\\]|\\+(?![\\"']|$))+/gi;
+
 export function redact(s, extra = []) {
   let out = String(s);
   for (const x of extra) if (x && x.length >= 8) out = out.split(x).join("***");
-  return out.replace(/art_v1_[0-9a-f]{16,}(\?expires=\d+)?/g, "art_v1_***").replace(/(authorization:\s*(bearer|basic)\s+)[^\s"']+/gi, "$1***");
+  return out.replace(/art_v1_[0-9a-f]{16,}(\?expires=\d+)?/g, "art_v1_***").replace(AUTH_HEADER, "$1***");
+}
+
+/** `redact` on every string (and key) inside a JSON value: redacting JSON text could break its quoting. */
+export function redactValue(v, extra = []) {
+  if (typeof v === "string") return redact(v, extra);
+  if (Array.isArray(v)) return v.map((x) => redactValue(x, extra));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [redact(k, extra), redactValue(x, extra)]));
+  return v;
 }
 
 /** Spawn without a shell; collects output; optional timeout (kills the process group). */
@@ -112,7 +123,7 @@ class Job {
   note(step, extra = {}) {
     const e = { t: now() - this.t0, step, ...extra };
     this.steps.push(e);
-    this.log(JSON.parse(redact(JSON.stringify(e), this.secrets)));
+    this.log(redactValue(e, this.secrets));
   }
   async timed(name, fn) {
     const s = now();

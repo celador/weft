@@ -35,14 +35,25 @@ function now() {
   return Date.now();
 }
 
+// The token stops before the backslashes of an escaped quote (`\"`), so redacting JSON text keeps it valid.
+const AUTH_HEADER = /(authorization:\s*(bearer|basic)\s+)(?:[^\s"'\\]|\\+(?![\\"']|$))+/gi;
+
 /** Redact anything that looks like a credential before it reaches a log line. */
 export function redact(s, extra = []) {
   let out = String(s);
   for (const x of extra) if (x && x.length >= 8) out = out.split(x).join("***");
   return out
     .replace(/art_v1_[0-9a-f]{16,}(\?expires=\d+)?/g, "art_v1_***")
-    .replace(/(authorization:\s*(bearer|basic)\s+)[^\s"']+/gi, "$1***")
+    .replace(AUTH_HEADER, "$1***")
     .replace(/sk-(ant-)?[A-Za-z0-9_-]{16,}/g, "sk-***");
+}
+
+/** `redact` on every string (and key) inside a JSON value: redacting JSON text could break its quoting. */
+export function redactValue(v, extra = []) {
+  if (typeof v === "string") return redact(v, extra);
+  if (Array.isArray(v)) return v.map((x) => redactValue(x, extra));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [redact(k, extra), redactValue(x, extra)]));
+  return v;
 }
 
 export function validateSpec(spec) {
@@ -196,7 +207,7 @@ export async function agentRun(runDir, opts = {}) {
   const runnerLog = join(runDir, "runner.log");
   const t0 = now();
   const timings = {};
-  const log = async (step, extra = {}) => appendFile(runnerLog, redact(JSON.stringify({ t: now(), step, ...extra }), secrets) + "\n");
+  const log = async (step, extra = {}) => appendFile(runnerLog, JSON.stringify(redactValue({ t: now(), step, ...extra }, secrets)) + "\n");
   const finish = async (result) => {
     result.timings = { ...timings, total_ms: now() - t0 };
     // Log "finished" BEFORE result.json appears: the controller treats result.json as the end of

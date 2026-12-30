@@ -27,7 +27,7 @@
 
 import { artifactsErrorCode, withRepo, type ArtifactsLike } from "@weft/artifacts";
 import type { EventDraft, EventRecord } from "@weft/protocol";
-import type { ClaimStatus, Grant, Result } from "@weft/sequencer";
+import { redactText, type ClaimStatus, type Grant, type Result } from "@weft/sequencer";
 import { abandonInCoordinator, bindingFor, ingest, iriosNs, publicChange, subscriber, type ArtifactsEnv, type ChangeRow, type Kit, type TrunkRow } from "./artifacts";
 import type { Registry } from "./registry";
 import { REPO_NAME, sha256Hex } from "./registry";
@@ -114,6 +114,16 @@ async function changeRow(env: IriosEnv, k: Kit, n: Names): Promise<ChangeRow | n
 async function latestRevision(d: D1Database, change: string, sha: string | null): Promise<RevisionRow | null> {
   if (!sha) return null;
   return d.prepare(`SELECT sha, status, onto_sha, rebased_sha, layer, workflow_id, processed_at, received_at, seq FROM revisions WHERE change_id = ? AND sha = ?`).bind(change, sha).first<RevisionRow>();
+}
+/** The error ProcessRevision recorded for a revision (its `rebase` evidence), redacted and bounded; null when none. */
+async function rebaseError(d: D1Database, change: string, sha: string): Promise<string | null> {
+  const row = await d.prepare(`SELECT data FROM evidence WHERE change_id = ? AND sha = ? AND kind = 'rebase' ORDER BY id DESC LIMIT 1`).bind(change, sha).first<{ data: string | null }>();
+  try {
+    const error = (JSON.parse(row?.data ?? "{}") as { error?: unknown }).error;
+    return typeof error === "string" && error ? redactText(error).text.slice(0, 500) : null;
+  } catch {
+    return null; // evidence is cut at 60 kB, so it may not parse
+  }
 }
 async function claimStatusOf(env: IriosEnv, n: Names): Promise<ClaimStatus | null> {
   const r = (await coordinator(env, n.repo).claimStatus(n.change)) as unknown as Result<ClaimStatus>;
@@ -346,7 +356,10 @@ export async function landOk(env: IriosEnv, k: Kit, n: Names, sha?: string): Pro
   const d = db(env, k);
   const rev = await latestRevision(d, n.change, row.head_sha);
   if (!rev || PENDING.has(rev.status)) return deny("processing", `ProcessRevision has not finished ${row.head_sha.slice(0, 12)} (${rev?.status ?? "not recorded"})`);
-  if (!LANDABLE.has(rev.status) || !rev.onto_sha) return deny(rev.status === "conflict" ? "conflict" : "failed", `ProcessRevision ${rev.status} on ${row.head_sha.slice(0, 12)}${rev.layer ? ` (layer ${rev.layer})` : ""}`);
+  if (!LANDABLE.has(rev.status) || !rev.onto_sha) {
+    const why = await rebaseError(d, n.change, row.head_sha);
+    return deny(rev.status === "conflict" ? "conflict" : "failed", `ProcessRevision ${rev.status} on ${row.head_sha.slice(0, 12)}${rev.layer ? ` (layer ${rev.layer})` : ""}${why ? `: ${why}` : ""}`);
+  }
   const tests = await d.prepare(`SELECT status FROM evidence WHERE change_id = ? AND sha = ? AND kind = 'test' ORDER BY id DESC LIMIT 1`).bind(n.change, row.head_sha).first<{ status: string }>();
   if (tests?.status === "fail") return deny("tests_failed", `tests fail on ${row.head_sha.slice(0, 12)} rebased onto ${rev.onto_sha.slice(0, 12)}`);
   const claims = await claimStatusOf(env, n);

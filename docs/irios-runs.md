@@ -104,7 +104,8 @@ holds a key this change needs: park the task in `scheduled` and requeue when tha
 
 `allow:false` reasons: `unknown_change`, `not_open`, `no_revision` (no push event yet), `stale_revision` (Weft's newest
 revision is not `sha`: wait for the event or push again), `processing` (retry in a few seconds), `conflict`, `failed`,
-`tests_failed`, `blocked`, `claim_wait`, `claim_die`, `held`. Only on `allow:true` does otto-cloud mint the 5-minute
+`tests_failed`, `blocked`, `claim_wait`, `claim_die`, `held`. `detail` says it in words; for `failed` and `conflict` it
+ends with the error ProcessRevision recorded, when there is one (redacted, at most 500 characters). Only on `allow:true` does otto-cloud mint the 5-minute
 project write token; the container then runs
 `git fetch <fork> <ref> && git push --force-with-lease=main:<trunkSha> <project remote> <sha>:refs/heads/main`.
 A stale lease (`rejected (stale info)` / `fetch first`) means trunk moved: rebase, push the run branch again, ask again.
