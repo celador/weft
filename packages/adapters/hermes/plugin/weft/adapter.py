@@ -29,7 +29,8 @@ no pre-check, and the commit (analysis + submit) runs on a background worker; it
 the model with a later tool result.
 
 FAIL OPEN. Hermes fails a ``pre_tool_call`` *closed* when it times out, so every network call is
-short, every error lets the tool run (and is logged to ``~/.cache/weft-hermes/<profile>.log``),
+short, every hook returns by a hard deadline (``WeftRouter._guarded``; enforce repos fail open there
+too), every error lets the tool run (and is logged to ``~/.cache/weft-hermes/<profile>.log``),
 and a circuit breaker (wcp.py) makes a dead or hung gateway cost at most one timeout per
 ``breaker_cooldown_s`` (default 300 s) for the whole process.
 """
@@ -38,6 +39,7 @@ from __future__ import annotations
 
 import atexit
 import collections
+import contextlib
 import contextvars
 import difflib
 import hashlib
@@ -57,7 +59,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:  # package import inside Hermes; flat import in tests
     from .wcp import (WcpClient, WcpError, clamp_timeout, hook_budget, hook_deadline, hook_expired,
@@ -66,6 +68,7 @@ try:  # package import inside Hermes; flat import in tests
     from .land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap, pending_path,
                        state_path, trunk_tips)
     from . import pyanalyze, standalone, status
+    from .gitproc import run_git
 except ImportError:  # pragma: no cover
     from wcp import (WcpClient, WcpError, clamp_timeout, hook_budget, hook_deadline, hook_expired,
                        hook_left, hook_share)  # type: ignore
@@ -73,10 +76,11 @@ except ImportError:  # pragma: no cover
     from land import (commit_time, detect_trunk, files_touched, is_ancestor, paths_overlap,  # type: ignore
                       pending_path, state_path, trunk_tips)
     import pyanalyze, standalone, status  # type: ignore
+    from gitproc import run_git  # type: ignore
 
 _land.TIMEOUT_CLAMP = clamp_timeout  # git calls in land.py respect a hook's time budget too
 
-ADAPTER_VERSION = "0.4.5"
+ADAPTER_VERSION = "0.4.6"
 EDIT_TOOLS = {"write_file", "patch"}
 TERMINAL_TOOLS = {"terminal"}
 # Tools that can run git: HEAD moves of the session's worktrees and trunk moves are watched
@@ -95,10 +99,15 @@ MAX_LATE_HOOKS = 4
 # Hook threads alive at once, late or not (``WeftRouter._guarded``): a slot is taken when the thread
 # starts and given back when its work and cleanup ended, so a stall cannot pile threads up. Not
 # lower: a hook can take seconds under load, and a slot bound near the number of busy chats would
-# skip Weft (refuse, in an enforce repo) for the next chat's hook when nothing is stuck.
+# skip Weft for the next chat's hook when nothing is stuck.
 MAX_HOOK_THREADS = 16
-WATCHDOG_DEFAULT_S = 20.0
-WATCHDOG_MAX_S = 25.0   # under Hermes's 30 s ``plugins.hook_callback_timeout``
+# While a hook is late, new ones get this long and leave wide worktrees out: enough for what is
+# cheap when git is well, and no queue behind the late one's locks when it is not.
+BUSY_DEADLINE_S = 0.8
+BUDGET_SHARE = 0.85     # of a hook's deadline: what its git / network waits may use up in total
+CALLER_LOCK_S = 0.25    # how long Hermes's own thread waits for one of the plugin's locks
+HOOK_LOAD_WAIT_S = 5.0  # ... and for the first load of the plugin's config
+SLOW_HOOK_S = 2.0       # a hook call longer than this is logged with where its time went
 GIT_PULL = re.compile(r"\bgit\b[^|;&]*\bpull\b")
 TRUNK_TTL_S = 600.0     # re-detect a repo's trunk branch at most this often
 LAND_RETRY_S = 60.0     # a pending (failed) auto-land is retried at most this often
@@ -218,16 +227,8 @@ def space_repo(checkout: str) -> Optional[str]:
 
 def _git_tracks(checkout: str, rel: str) -> bool:
     """True when git tracks ``rel`` in ``checkout`` (or cannot tell: fail closed)."""
-    timeout = clamp_timeout(10.0)
-    if timeout <= 0:
-        return True
-    try:
-        out = subprocess.run(["git", "-C", checkout, "ls-files", "--", rel], capture_output=True, text=True,
-                             timeout=timeout, stdin=subprocess.DEVNULL,
-                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return out.returncode != 0 or bool(out.stdout.strip())
+    out = run_git(checkout, "ls-files", "--", rel, timeout=clamp_timeout(10.0))
+    return out is None or out.returncode != 0 or bool(out.stdout.strip())
 
 
 def local_space_repo(checkout: str) -> Optional[str]:
@@ -494,21 +495,6 @@ _GIT_VALUE_OPTS = {"-c", "--namespace", "--exec-path", "--config-env"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 
 
-# Programs that run no other program, whatever their arguments (``may_commit``). Deliberately
-# short: `sort` (--compress-program), `rg` (--pre), `sed` (the `e` command), `awk`, `env`, `xargs`,
-# every interpreter and every script are not here, so a call that uses one can commit. Nor is
-# `git`, with any subcommand: a pager, an external diff, a textconv filter, fsmonitor or an alias
-# from the repo's own config makes `git log` or `git status` run a program too.
-READ_ONLY_COMMANDS = {
-    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "echo", "printf", "pwd", "cd", "which",
-    "stat", "diff", "cmp", "uniq", "cut", "tr", "date", "true", "false", "test", "[", "file", "du", "df",
-    "basename", "dirname", "realpath", "readlink", "sleep", "mkdir", "touch", "find"}
-_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
-_SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;"}        # a command word follows
-_REDIRECTS = {">", ">>", "<", "<>", ">&", "<&", "&>", "&>>", ">|"}      # a file (or fd) follows
-_OPERATOR_CHARS = set("();<>|&")  # what shlex (punctuation_chars) returns as operator tokens
-
-
 def _git_options(words: List[str], i: int) -> Tuple[int, List[Tuple[str, Optional[str]]]]:
     """Walk git's own options after the ``git`` at ``words[i]``: (index of the subcommand word,
     ``len(words)`` when there is none; the options as (option, value), the value only for ``-C``
@@ -524,56 +510,6 @@ def _git_options(words: List[str], i: int) -> Tuple[int, List[Tuple[str, Optiona
             opts.append((opt, None))
             j += 1
     return j, opts
-
-
-def may_commit(tool: str, command: str) -> bool:
-    """Whether a terminal / ``execute_code`` call can be a ``git commit`` as far as its text shows.
-
-    For the hook watchdog only (``WeftRouter.pre_tool_call``): when an enforce repo's check gave
-    no verdict, the doubt goes against the call. So this is an allowlist, not a search for
-    spellings of a commit: a call cannot commit only when EVERY command in it is one known to
-    run no other program. False needs all of:
-
-    - a ``terminal`` command (code is never parsed) on one line, without ``$`` or a backtick
-      (an expansion or ``$'\\x67it'`` can spell any word), that parses as shell words;
-    - only plain separators (``;`` ``&&`` ``||`` ``|`` ``&`` ``( )``) and redirections between
-      its commands;
-    - each command word, as the shell would read it (``'l's`` is ``ls``), in
-      ``READ_ONLY_COMMANDS`` and written bare (no path, no ``X=1`` before it), ``find`` without
-      ``-exec`` / ``-ok``.
-
-    Everything else is True: ANY ``git`` command (``git status`` too: the repo's config can make
-    it run a program), ``sh -c ...``, ``perl5.36 -e ...``, ``gawk``, ``env -S``, ``make``,
-    ``./ship.sh``, a program this list does not know. Only the command position is read, so
-    ``grep -r exec src/`` and ``echo "use git here"`` stay False. A redirection's target is not
-    judged: writing a file, a git config included, is not a commit, and the git call that would
-    then use it is one here.
-    Pure text: no I/O, it runs on the hook's caller."""
-    if tool in OPAQUE_TOOLS:
-        return True
-    if any(c in command for c in "$`\n\r"):
-        return True
-    words, clean = _shell_words(command)
-    if words is None or not clean:
-        return True
-    start, program, i = True, "", 0
-    while i < len(words):
-        word = words[i]
-        if word and set(word) <= _OPERATOR_CHARS:  # (an empty word is a quoted '' argument)
-            if word in _SEPARATORS:
-                start = True
-            elif word in _REDIRECTS:
-                i += 1  # its target is not a command
-            else:
-                return True  # `<(`, `;>`...: not read here
-        elif start:
-            start, program = False, word
-            if word not in READ_ONLY_COMMANDS:
-                return True
-        elif program == "find" and word in _FIND_RUNS:
-            return True
-        i += 1
-    return False
 
 
 def git_head_writes(command: Any, cwd: Optional[str]) -> Tuple[List[str], bool]:
@@ -700,12 +636,14 @@ class Config:
     # best effort within ``capture_budget_s`` (what is not captured by then is left out).
     hook_budget_s: float = 10.0
     capture_budget_s: float = 8.0
-    # Hard cap on how long a tool hook may hold the tool call, whatever it is doing (the budget
-    # above only clamps git / network waits). Past it the router returns (fail open) and lets the
-    # work finish in the background: see ``WeftRouter._guarded``. 20 s is the default; a setting
-    # may go from 0 (off) up to ``WATCHDOG_MAX_S`` (25 s), which is still under Hermes's own
-    # ``plugins.hook_callback_timeout`` (30 s). ``watchdog_seconds`` enforces the range.
-    hook_watchdog_s: float = WATCHDOG_DEFAULT_S
+    # The hard deadline of a tool hook, whatever it is doing (the budget above only clamps git /
+    # network waits). Past it the router returns, the tool runs (fail open, enforce repos too) and
+    # the work is abandoned: see ``WeftRouter._guarded``. 12 s by default; a value over 20 s, or
+    # 0, is refused (``standalone.deadline_seconds``). Hermes's own limit is 30 s.
+    hook_watchdog_s: float = standalone.HOOK_DEADLINE_DEFAULT_S
+    # Above this load average per CPU an opaque call's wide capture is skipped (0: never). Off for
+    # directly constructed configs (tests); the config readers turn it on (default 4).
+    shed_load_per_cpu: float = 0.0
 
     @property
     def route_key(self) -> str:
@@ -776,7 +714,8 @@ class Config:
             url="", repo="", token="", agent=f"hermes-{profile}", profile=profile, roots=[], mode=st.mode,
             node="", analyzer=analyzer, log_path=log_path, default_mode=st.mode,
             excludes=[_real(x) for x in DEFAULT_EXCLUDES], auto_land=False, links=links, settings=st,
-            async_advise=True, capture_budget_s=st.capture_budget_s, hook_watchdog_s=st.hook_watchdog_s)
+            async_advise=True, capture_budget_s=st.capture_budget_s, hook_watchdog_s=st.hook_watchdog_s,
+            shed_load_per_cpu=st.shed_load_per_cpu)
 
     @staticmethod
     def load(path: Optional[Path] = None, profile: Optional[str] = None) -> Optional["Config"]:
@@ -1542,16 +1481,8 @@ def read_text(path: str) -> Optional[str]:
 def git(worktree: str, *args: str, timeout: float = 3.0) -> Optional[str]:
     """stdout of a git command in ``worktree``; None on any failure, and at once (no process)
     when the calling tool hook's time budget is spent."""
-    timeout = clamp_timeout(timeout)
-    if timeout <= 0:
-        return None
-    try:
-        # GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
-        out = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True,
-                             timeout=timeout, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-        return out.stdout if out.returncode == 0 else None
-    except Exception:
-        return None
+    out = run_git(worktree, *args, timeout=clamp_timeout(timeout))
+    return out.stdout if out is not None and out.returncode == 0 else None
 
 
 # ------------------------------------------------------------------------------------------
@@ -1559,7 +1490,8 @@ def git(worktree: str, *args: str, timeout: float = 3.0) -> Optional[str]:
 # ------------------------------------------------------------------------------------------
 
 MAX_SNAPSHOT_TEXTS = 300       # dirty files whose text is kept before a call (the rest: stat only)
-SNAPSHOT_WORKERS = 8           # worktrees snapshotted in parallel around one call
+SNAPSHOT_WORKERS = 6           # worktrees snapshotted in parallel (fewer than gitproc.MAX_GIT_PROCS: wide
+                               # captures never take every git slot from named / own ones)
 WORKTREE_LIST_TTL_S = 2.0
 BUSY_STALE_S = 6 * 3600.0      # a capture window that never closed stops counting after this
 MAX_WINDOWS = 16               # capture windows kept per worktree (terminal) and for edits
@@ -1902,15 +1834,40 @@ class HookCall:
     ``late`` is set when the watchdog stopped waiting: Hermes goes on (the tool runs, or the next
     tool call starts) while the hook's work is still going. From then on that work must not keep
     a before-picture (``WeftAdapter._register``) or report an after-picture it has not read yet
-    (``hook_late``). ``undo`` drops what the call did set up; it runs when the late work ends."""
+    (``hook_late``), and a verdict it gets is dropped. ``undo`` drops what the call did set up; it
+    runs at the deadline and once more when the late work ends."""
     late: threading.Event = field(default_factory=threading.Event)
-    # pre_tool_call: whether a repo the call resolved to is in enforce mode (None: not resolved yet)
-    enforce: Optional[bool] = None
     undo: List[Callable[[], None]] = field(default_factory=list)
+    # why this call leaves wide worktrees out ("": it does not)
+    skip_wide: str = ""
+    # where the time goes: finished phases (name -> seconds) and the one running (name, since)
+    phases: Dict[str, float] = field(default_factory=dict)
+    doing: Optional[Tuple[str, float]] = None
     # the key this call's before-picture is pending under (``anon-...`` when Hermes gave no id)
     pending_key: str = ""
     # an enforce repo's "reported late" line was logged for this call (once, not per worktree)
     late_noted: bool = False
+
+    def drop(self, log: Callable[[str], None]) -> None:
+        """Run ``undo`` (each entry once, whichever thread gets to it)."""
+        while self.undo:
+            try:
+                fn = self.undo.pop()
+            except IndexError:  # the other thread took the last one
+                return
+            try:
+                fn()
+            except Exception as err:
+                log(f"dropping a late capture failed: {err!r}")
+
+    def spent(self, total: float) -> str:
+        """``capture 6.1s, gateway 1.0s, other 0.3s``: where ``total`` seconds went, longest first.
+        ``other``: lock waits, routing, a CPU that was busy elsewhere."""
+        phases, doing = dict(self.phases), self.doing
+        if doing:
+            phases[doing[0]] = phases.get(doing[0], 0.0) + time.monotonic() - doing[1]
+        phases["other"] = total - sum(phases.values())
+        return ", ".join(f"{k} {v:.1f}s" for k, v in sorted(phases.items(), key=lambda p: -p[1]) if v >= 0.05)
 
 
 _HOOK_CALL: "contextvars.ContextVar[Optional[HookCall]]" = contextvars.ContextVar("weft_hook_call", default=None)
@@ -1922,11 +1879,52 @@ def hook_late() -> bool:
     return bool(call is not None and call.late.is_set())
 
 
-def watchdog_seconds(value: Any) -> float:
-    """``hook_watchdog_s`` as the router uses it: 0 (off) to ``WATCHDOG_MAX_S``; what is not a
-    number (a boolean, a NaN: it would make ``Event.wait`` raise on every hook) is the default.
-    Same parser as the plugin settings (``standalone.clamp_seconds``)."""
-    return standalone.clamp_seconds(value, WATCHDOG_DEFAULT_S, 0.0, WATCHDOG_MAX_S)
+@contextlib.contextmanager
+def phase(name: str) -> Iterator[None]:
+    """Count the time of this block as ``name`` in the hook call this thread serves (outside a hook
+    thread nothing is recorded). A phase inside another one is not counted in the outer one."""
+    call = _HOOK_CALL.get()
+    if call is None:
+        yield
+        return
+    outer, now = call.doing, time.monotonic()
+    if outer:
+        call.phases[outer[0]] = call.phases.get(outer[0], 0.0) + now - outer[1]
+    call.doing = (name, now)
+    try:
+        yield
+    finally:
+        now = time.monotonic()
+        call.phases[name] = call.phases.get(name, 0.0) + now - call.doing[1]
+        call.doing = (outer[0], now) if outer else None
+
+
+@contextlib.contextmanager
+def lock_within(lock: Any, seconds: float = CALLER_LOCK_S) -> Iterator[bool]:
+    """Hold ``lock`` if it can be had within ``seconds``; yields whether it was."""
+    got = lock.acquire(timeout=seconds)
+    try:
+        yield got
+    finally:
+        if got:
+            lock.release()
+
+
+_WIDE_SKIP_LOGGED_AT: Dict[str, float] = {}  # kind of reason -> when it was last logged
+
+
+def wide_skipped(log: Callable[[str], None]) -> bool:
+    """True when this hook call leaves wide worktrees out (``HookCall.skip_wide``); the reason is
+    logged at most once a minute."""
+    call = _HOOK_CALL.get()
+    if call is None or not call.skip_wide:
+        return False
+    kind, now = call.skip_wide.split(" ", 1)[0], time.monotonic()
+    if now - _WIDE_SKIP_LOGGED_AT.get(kind, -1e9) > 60.0:
+        _WIDE_SKIP_LOGGED_AT[kind] = now
+        log(f"wide capture skipped: {call.skip_wide}; only worktrees a call names or the session works in "
+            "are captured (logged once a minute)")
+    return True
 
 
 @dataclass
@@ -2056,9 +2054,20 @@ class WeftAdapter:
         return self.cfg.mode != "enforce" and self.cfg.async_advise
 
     def _defer(self, fn: Callable[[], None]) -> None:
-        if not self.deferred:
-            fn()
-            return
+        """Run a report: on the background worker in an advise repo, at once in an enforce repo.
+        There too it goes to the worker when the hook's time is up (or runs out during it: the
+        idempotency key makes the second try the same report), so it is late but not lost."""
+        if not self.deferred and not hook_late() and not hook_expired():
+            try:
+                fn()
+                return
+            except WcpError as err:
+                if err.code != "budget":
+                    raise
+        self._later(fn)
+
+    def _later(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` on the background worker (no hook budget there)."""
         self._work.put(fn)
         if not (self._worker and self._worker.is_alive()):
             self._worker = threading.Thread(target=self._work_loop, name=f"weft-{self.cfg.repo}", daemon=True)
@@ -2159,6 +2168,10 @@ class WeftAdapter:
 
     def _call(self, fn: Callable[[str], Any]) -> Any:
         """Run ``fn(session)``; re-hello once if the session expired (§8.2)."""
+        with phase("gateway"):
+            return self._call_now(fn)
+
+    def _call_now(self, fn: Callable[[str], Any]) -> Any:
         try:
             session = self.ensure_session()
             try:
@@ -2362,7 +2375,8 @@ class WeftAdapter:
         # The session opens lazily on the first edit. Hello before reading the base: otherwise the
         # first edit carries the pre-hello base 0 and every symbol landed earlier in the repo's
         # log looks like a stale_overwrite to a checkout that already contains it.
-        self.ensure_session()
+        with phase("gateway"):
+            self.ensure_session()
         event: Dict[str, Any] = {
             "kind": "edit", "base_seq": self._effective_base(), "files": files, "reads": reads,
             "writes": writes, "tool": {"name": tool, "harness_event": hook},
@@ -2396,7 +2410,8 @@ class WeftAdapter:
                 if name in WATCH_TOOLS:
                     block = self._pre_terminal(name, args, tool_call_id, task_id)
                     if not block:
-                        self.watch_begin(tool_call_id, str(args.get("command") or args.get("code") or ""))
+                        with phase("heads"):
+                            self.watch_begin(tool_call_id, str(args.get("command") or args.get("code") or ""))
                     return block
                 if name in COMPLETION_TOOLS:
                     if self.worktrees or self.work_shas:
@@ -2471,13 +2486,17 @@ class WeftAdapter:
                     "the new declaration (or negotiate with that agent). If you have checked it and this exact "
                     "edit is still right without adapting to their change (for example, the new parameter is "
                     "optional), retry it unchanged once more and Weft will validate it against the current log.")}
-        reads, writes = self.analyzer.analyze([(t.rel, pend.before[t.abs], after)], t.worktree,
-                                              self.scope.prefix_for(t.worktree))
-        if not writes:
+        with phase("analysis"):
+            reads, writes = self.analyzer.analyze([(t.rel, pend.before[t.abs], after)], t.worktree,
+                                                  self.scope.prefix_for(t.worktree))
+        if not writes or hook_late():
             return None
         event = self._event([t.rel], reads, writes, unified_diff(t.rel, pend.before[t.abs], after),
                             name, pend.call_id, "pre_tool_call")
         verdict = self._submit("check", event, pend.call_id)
+        if hook_late():  # the edit ran without waiting for this
+            self.log(f"[{self.cfg.repo}] check verdict for {t.rel} came after the deadline: dropped")
+            return None
         if verdict.get("verdict") != "reject":
             # Warnings reach the model with the commit verdict (§8.3 step 2). A previously_reverted
             # note (§6.6) is given once per key per session, on this check, so it cannot wait for
@@ -2492,8 +2511,11 @@ class WeftAdapter:
         if self.cfg.mode != "enforce":
             self._queue(verdict, "[weft] (advisory) this edit would be rejected:")
             return None
-        notes = self._cause_notes(verdict)  # network (event fetch): outside the lock
+        with phase("gateway"):
+            notes = self._cause_notes(verdict)  # network (event fetch): outside the lock
         with self.lock:
+            if hook_late():
+                return None
             self.pending.pop(pend.call_id, None)
             self._queue(verdict, notes=notes)
             context = self._take_outbox()
@@ -2503,6 +2525,9 @@ class WeftAdapter:
         if codes:
             with self.lock:
                 self.blocked_edits[fingerprint] = (codes, context)
+                call = _HOOK_CALL.get()
+                if call is not None:  # the deadline passed while this block was on its way back
+                    call.undo.append(lambda: self.blocked_edits.pop(fingerprint, None))
                 while len(self.blocked_edits) > MAX_BLOCKED_EDITS:
                     self.blocked_edits.popitem(last=False)
         self.log(f"check rejected {t.rel} seq {verdict.get('seq')}")
@@ -2526,7 +2551,8 @@ class WeftAdapter:
         - ``own``: every worktree this session works in (``self.worktrees``), whatever the
           command says (a script or a build can write there without naming it);
         - ``wide``: when the call is opaque (a variable, ``$(...)``, an unparsed directory change,
-          inline code, a bound hit, ``execute_code``...), every worktree of the repo.
+          inline code, a bound hit, ``execute_code``...), every worktree of the repo; none while the
+          machine is overloaded or an earlier hook is stuck (``wide_skipped``).
 
         Naming a worktree does not make it the session's: only a change there (``_post_terminal``)
         or a commit there (``watch_end``) does. A ``named`` worktree the call runs a HEAD-moving
@@ -2545,7 +2571,7 @@ class WeftAdapter:
         for wt in list(self.worktrees):
             if os.path.isdir(wt):
                 plan.setdefault(wt, "own")
-        if scan.opaque:
+        if scan.opaque and not wide_skipped(self.log):
             for wt in self.repo_worktrees():
                 plan.setdefault(wt, "wide")
         if not plan:
@@ -2580,7 +2606,8 @@ class WeftAdapter:
                     remember_clean(wt, part.head)
             return part
 
-        parts = self._capture(take, worktrees, plan, name, call_id)
+        with phase("capture"):
+            parts = self._capture(take, worktrees, plan, name, call_id)
         if not parts:
             return None
         writes = self._head_writes(name, args, base, plan)
@@ -2900,6 +2927,8 @@ class WeftAdapter:
         if self.cfg.mode != "enforce":
             return None
         result = self._call(lambda s: self.client.gate(s, gate))
+        if hook_late():
+            return None  # the call went on without this answer: not shown, not counted as a refusal
         self.rec.gate(gate, bool(result.get("allow", True)), result.get("open_errors") or [], str(result.get("reason") or ""))
         if result.get("allow", True) or self._retreat(gate, what, result):
             return None
@@ -2966,6 +2995,8 @@ class WeftAdapter:
         except Exception as err:
             self.log(f"pre_verify gate failed open: {err}")
             return None
+        if hook_late():
+            return None
         if result.get("allow", True):
             self.refusals.clear()
             return None
@@ -2988,7 +3019,7 @@ class WeftAdapter:
 
     def _post_tool_call(self, tool_name: str, args: Optional[dict], tool_call_id: str) -> None:
         name = normalize_tool(tool_name)
-        pend = self._take_pending(name, tool_call_id)
+        pend = self._take_pending(name, tool_call_id) if name in EDIT_TOOLS | WATCH_TOOLS else None
         try:
             if pend and pend.kind == "edit":
                 self._close_window(pend.call_id)
@@ -3003,7 +3034,8 @@ class WeftAdapter:
         except Exception as err:
             self.log(f"post_tool_call {name} failed: {err!r}")
         if name in WATCH_TOOLS:
-            self.watch_end(tool_call_id, name)
+            with phase("heads"):
+                self.watch_end(tool_call_id, name)
 
     @staticmethod
     def _current(path: str) -> Optional[str]:
@@ -3045,7 +3077,8 @@ class WeftAdapter:
             return
         rels = [(t.rel, b, a) for t, b, a in changes]
         worktree = changes[0][0].worktree
-        reads, writes = self.analyzer.analyze(rels, worktree, self.scope.prefix_for(worktree))
+        with phase("analysis"):
+            reads, writes = self.analyzer.analyze(rels, worktree, self.scope.prefix_for(worktree))
         if not writes:
             return
         diff = "".join(unified_diff(r, b, a) for r, b, a in rels)
@@ -3065,6 +3098,12 @@ class WeftAdapter:
         """Diff every worktree captured before the call, in a bounded time (see ``_capture``):
         ``named`` / ``own`` first and always, ``wide`` ones until ``capture_budget_s``."""
         self._close_window(parts[0].call_id)  # before the post-call snapshots: see self.activity
+        if self.cfg.mode == "enforce" and (hook_late() or hook_expired()):
+            # Out of time before the after-picture: this thread's git calls would all give up now.
+            # An enforce repo reports late rather than never (``_late_after``), off the hook.
+            self._late_after(parts[0].tool, parts[0].call_id)
+            self._later(lambda: self._post_terminal_all(parts))
+            return
         started = time.monotonic()
         hook_until = hook_deadline() or started + max(1.0, float(self.cfg.hook_budget_s))
 
@@ -3079,19 +3118,23 @@ class WeftAdapter:
 
         core = [p for p in parts if p.reach != "wide"]
         wide = [p for p in parts if p.reach == "wide"]
+        if wide and wide_skipped(self.log):
+            parts, wide = core, []
         probes: Dict[int, Tuple[Optional[Snap], Optional[str], bool]] = {}
-        for p, (done, res) in zip(core, _pool_map_until(probe, core, hook_until, "core")):
-            if done:
-                probes[id(p)] = res
+        with phase("diff"):
+            for p, (done, res) in zip(core, _pool_map_until(probe, core, hook_until, "core")):
+                if done:
+                    probes[id(p)] = res
         if wide:
-            results = _pool_map_until(probe, wide, min(hook_until, self._wide_deadline(started)))
+            with phase("diff"):
+                results = _pool_map_until(probe, wide, min(hook_until, self._wide_deadline(started)))
             for p, (done, res) in zip(wide, results):
                 if done:
                     probes[id(p)] = res
             if sum(id(p) in probes for p in wide) < len(wide):
                 self.log(f"[{self.cfg.repo}] wide diff cut: diffed {sum(id(p) in probes for p in wide)} of "
                          f"{len(wide)} in {time.monotonic() - started:.1f}s; the rest are not diffed")
-        if self._late_after(parts[0].tool, parts[0].call_id):
+        if not parts or self._late_after(parts[0].tool, parts[0].call_id):
             return
         for part in parts:
             if id(part) not in probes:
@@ -3417,7 +3460,10 @@ class WeftAdapter:
     def transform_tool_result(self, tool_name: str = "", result: Any = None, **_: Any) -> Optional[str]:
         if not self.outbox:
             return None
-        text = self._take_outbox()
+        with lock_within(self.lock) as got:  # (runs on Hermes's own thread)
+            if not got:
+                return None  # stays queued: the next tool result carries it
+            text = self._take_outbox()
         if not text or not isinstance(result, str):
             return None
         block = f"[weft diagnostics]\n{text}"
@@ -3472,7 +3518,7 @@ class WeftRouter:
         self._clock = clock
         self._loaded_at = clock()
         # Hook threads (``_guarded``): ``_running`` counts every one alive, ``_late`` the ones
-        # the watchdog gave up waiting for. Both under ``_late_lock``.
+        # abandoned at their deadline. Both under ``_late_lock`` (never held during any work).
         self._running = 0
         self._late = 0
         self._late_lock = threading.Lock()
@@ -3536,9 +3582,11 @@ class WeftRouter:
             return ""
         conv = str(kw.get("conversation_id") or "").strip()[:200]
         sid = str(kw.get("session_id") or "").strip()[:200]
-        with self.lock:
+        # Asked on Hermes's own thread too, for every tool: a stuck hook may hold the lock, and then
+        # the ids are only looked up; the next call records the pair.
+        with lock_within(self.lock) as got:
             if conv:
-                if sid and sid != conv:
+                if got and sid and sid != conv:
                     known = self._conversations.get(sid)
                     self._conversations[sid] = conv
                     self._conversations.move_to_end(sid)
@@ -3610,9 +3658,9 @@ class WeftRouter:
             if session:
                 adapter.on_idle, adapter.idle_clock = self._idle_retire, self._clock
             self.adapters[(repo, session)] = adapter
-            if adapter._pending_exists():  # a land a previous process could not post
-                adapter.request_land("retrying a pending land")
-            return adapter
+        if adapter._pending_exists():  # a land a previous process could not post
+            adapter.request_land("retrying a pending land")  # (starts a process: not under the lock)
+        return adapter
 
     def _evict_idle(self) -> None:
         """Close conversation adapters idle for ``SESSION_IDLE_S`` (the gateway lives for days and
@@ -3697,7 +3745,7 @@ class WeftRouter:
             if hit and hit[1] not in repos:
                 repos.append(hit[1])
                 seeds.append(hit[0])
-        if not scan.opaque:
+        if not scan.opaque or wide_skipped(self.log):
             return repos
         for adapter in self._live(session):
             route = adapter.cfg.route_key
@@ -3720,9 +3768,10 @@ class WeftRouter:
         return repos
 
     def _live(self, session: Optional[str] = None) -> List[WeftAdapter]:
-        """Live adapters: all of them, or only one conversation's (``session``)."""
-        with self.lock:
-            return [a for (_, s), a in self.adapters.items() if session is None or s == session]
+        """Live adapters: all of them, or only one conversation's (``session``). Without the lock
+        when a stuck hook holds it (``list(dict.items())`` is one step under the GIL)."""
+        with lock_within(self.lock):
+            return [a for (_, s), a in list(self.adapters.items()) if session is None or s == session]
 
     def set_mode(self, mode: str) -> None:
         """Switch every live checkout (and later ones) to ``advise`` / ``enforce`` right now."""
@@ -3741,7 +3790,8 @@ class WeftRouter:
             hit = self.scope.locate_dir(directory)  # see ``_repos``
         return self.adapter_for(hit[1], self.session_key(kw or {})) if hit else None
 
-    def pre_tool_call(self, tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> Optional[dict]:
+    def pre_tool_call(self, tool_name: str = "", args: Optional[dict] = None,
+                      entered: Optional[float] = None, **kw: Any) -> Optional[dict]:
         name = normalize_tool(tool_name)
         if name not in GUARDED_TOOLS:
             # web_search, read_file...: no repo to capture or gate, so nothing to wait on. Only
@@ -3751,62 +3801,8 @@ class WeftRouter:
             except Exception as err:  # fail open
                 self.log(f"route {name} failed open: {err!r}")
             return None
-        call_id = str(kw.get("tool_call_id") or "")
-        call = HookCall()
-        a = args if isinstance(args, dict) else {}
-        command = str(a.get("command") or a.get("code") or "")
-        # What an enforce repo can refuse: an edit, a kanban completion, a commit (any call
-        # that can be one as far as its text shows: ``may_commit``).
-        gated = (name in EDIT_TOOLS or name in COMPLETION_TOOLS
-                 or (name in WATCH_TOOLS and may_commit(name, command)))
-
-        def budgeted() -> Optional[dict]:
-            # One budget for the whole hook call, whatever number of repos it fans out to.
-            with hook_budget(self.cfg.hook_budget_s):
-                return self._pre_tool_call(tool_name, args, **kw)
-
-        def late() -> None:
-            # The tool ran without waiting for this capture (or was refused), so what the hook
-            # set up for the call is not a before-picture of it: drop it (snapshots, capture
-            # windows, HEAD watch), whatever key it was kept under. Runs on the hook's own
-            # thread after its work returned, so nothing is appended to ``undo`` meanwhile.
-            undo, call.undo = call.undo, []
-            for fn in undo:
-                try:
-                    fn()
-                except Exception as err:
-                    self.log(f"pre_tool_call {name} {call_id[:40]}: dropping a late capture failed: {err!r}")
-
-        def unanswered(why: str, late: bool = False) -> Optional[dict]:
-            # No verdict in time. Advise repos fail open. A call an enforce repo could have
-            # refused fails CLOSED instead: the check it did not wait for may be a block. Which
-            # repos the call touches is known once the hook resolved them (``call.enforce``);
-            # before that, any enforce repo in this config counts.
-            if not gated:
-                return None
-            enforce = call.enforce if call.enforce is not None else self._any_enforce()
-            if not enforce:
-                return None
-            return {"action": "block", "message": (
-                f"[weft] {name} was not run: {why}, and this repo is in enforce mode, so the call "
-                "is refused instead of running unchecked. Nothing is wrong with the call itself. "
-                "Retry it shortly; it stays refused until Weft's earlier checks have finished.")}
-
-        return self._guarded("pre_tool_call", f"{name} {call_id[:40]}", budgeted, call=call,
-                             on_late=late, unanswered=unanswered)
-
-    def _any_enforce(self) -> bool:
-        """Whether any repo of this config can be in enforce mode (no lock, no I/O: this runs on
-        the hook's caller thread while other hook threads may be stuck)."""
-        cfg = self.cfg
-        # (``cfg.mode`` is one repo's mode: it means something only when the config names a repo)
-        if "enforce" in (os.environ.get("WEFT_HERMES_MODE"), cfg.default_mode, cfg.mode if cfg.repo else None):
-            return True
-        try:
-            return ("enforce" in tuple((cfg.modes or {}).values())
-                    or any(a.cfg.mode == "enforce" for a in tuple(self.adapters.values())))
-        except RuntimeError:  # a dict changed under us: do not guess
-            return True
+        return self._guarded("pre_tool_call", f"{name} {str(kw.get('tool_call_id') or '')[:40]}",
+                             lambda: self._pre_tool_call(tool_name, args, **kw), entered=entered)
 
     def _cleanup(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` off the caller's thread, on the one cleanup worker (it may wait on a lock a
@@ -3835,31 +3831,47 @@ class WeftRouter:
                 self._cleanup_thread = None
                 self.log(f"could not start the hook cleanup thread ({err})")
 
-    def _guarded(self, hook: str, what: str, fn: Callable[[], Any], call: Optional[HookCall] = None,
-                 on_late: Optional[Callable[[], None]] = None,
-                 unanswered: Optional[Callable[..., Any]] = None, late_cap: bool = True) -> Any:
-        """Run one hook's work on its own thread and wait at most ``hook_watchdog_s`` for it.
+    def _wide_skip(self, late: int) -> str:
+        """Why a hook starting now leaves wide worktrees out ("": it does not)."""
+        if late:
+            return "an earlier hook is still running past its deadline"
+        limit = self.cfg.shed_load_per_cpu
+        if limit > 0:
+            try:
+                load = os.getloadavg()[0] / (os.cpu_count() or 1)
+            except OSError:
+                return ""
+            if load > limit:
+                return f"load {load:.1f} per CPU (limit {limit:g})"
+        return ""
+
+    def _guarded(self, hook: str, what: str, fn: Callable[[], Any], entered: Optional[float] = None,
+                 on_skipped: Optional[Callable[[], None]] = None, late_cap: bool = True) -> Any:
+        """Run one hook's work on its own thread and wait for it until a hard deadline:
+        ``hook_watchdog_s`` after ``entered`` (when Hermes called the plugin; default: now).
 
         Hermes fails ``pre_tool_call`` CLOSED when a callback passes ``plugins.hook_callback_timeout``
         (30 s) and then refuses every tool call of every chat for a minute ("pre_tool_call plugin
         callback timed out or is still running"). The hook budget only clamps git and gateway
-        waits; this bounds everything else too (file reads, lock waits, CPU starved by parallel
-        chats).
+        waits; this bounds everything else too (starting a process, file reads, lock waits, a CPU
+        starved by other work).
 
-        Past the watchdog the hook returns ``unanswered("...", late=True)`` (None = fail open: the tool
-        runs; a block for a call an enforce repo could have refused), ``call.late`` is set so the
-        work still going keeps and reports nothing it had not read yet, and ``on_late`` runs when
-        that work ends. A late hook's slot is given back only after that cleanup.
+        At the deadline the hook returns None: the tool runs (FAIL OPEN, enforce repos too: the
+        same as for an unreachable gateway). ``call.late`` is set, so the abandoned work keeps no
+        before-picture, its verdict is dropped, and what the call had set up is undone (off this
+        thread) now and again when that work ends. Its slot is given back only after that.
 
-        Threads are bounded at the moment one would start: a hook takes one of
+        No pile-up: while a hook is late, new ones get ``BUSY_DEADLINE_S`` instead and leave wide
+        worktrees out. Threads are bounded at the moment one would start: a hook takes one of
         ``MAX_HOOK_THREADS`` slots then and gives it back when its work and cleanup ended, so
         hooks that start together cannot exceed it. While ``MAX_LATE_HOOKS`` hooks are late,
-        further ``late_cap`` hooks (``pre_tool_call``) get no thread either. A hook that gets no
-        thread returns ``unanswered("...")`` at once (logged once a minute)."""
-        limit = watchdog_seconds(self.cfg.hook_watchdog_s)
-        if limit <= 0:
-            return fn()
-        call = call or HookCall()
+        further ``late_cap`` hooks get no thread either. A hook that gets no thread returns None
+        at once, after ``on_skipped`` (logged once a minute).
+
+        A call that took more than ``SLOW_HOOK_S`` is logged with where its time went."""
+        entered = time.monotonic() if entered is None else entered
+        limit = standalone.deadline_seconds(self.cfg.hook_watchdog_s)
+        call = HookCall()
         with self._late_lock:
             late, running = self._late, self._running
             full = running >= MAX_HOOK_THREADS or (late_cap and late >= MAX_LATE_HOOKS)
@@ -3870,9 +3882,14 @@ class WeftRouter:
             if now - self._skip_logged_at > 60.0:
                 self._skip_logged_at = now
                 self.log(f"{hook} {what}: skipped, {late} earlier hook call(s) still running past the "
-                         f"{limit:g}s watchdog, {running} hook thread(s) alive (logged once a minute)")
-            return unanswered("Weft is busy checking other tool calls") if unanswered else None
-        started = time.monotonic()
+                         f"{limit:g}s deadline, {running} hook thread(s) alive (logged once a minute)")
+            if on_skipped:
+                on_skipped()
+            return None
+        if late:
+            limit = min(limit, BUSY_DEADLINE_S)
+        call.skip_wide = self._wide_skip(late)
+        budget = min(max(0.1, float(self.cfg.hook_budget_s)), limit * BUDGET_SHARE)
         state: Dict[str, Any] = {"done": False, "late": False, "value": None}
         gate = threading.Lock()
         done = threading.Event()
@@ -3880,16 +3897,19 @@ class WeftRouter:
 
         def work() -> Any:
             _HOOK_CALL.set(call)
-            return fn()
+            # One budget for the whole hook call, whatever number of repos it fans out to.
+            with hook_budget(until=entered + budget):
+                return fn()
+
+        def undo() -> None:
+            call.drop(lambda m: self.log(f"{hook} {what}: {m}"))
 
         def run() -> None:
             value, late_run = None, False
             try:
                 try:
                     value = context.run(work)
-                except Exception as err:
-                    # Fail open, enforce repos included: the adapter's rule for every error
-                    # (module docstring, FAIL OPEN), unlike a check that is merely late.
+                except Exception as err:  # fail open (module docstring), enforce repos included
                     self.log(f"{hook} {what} failed open: {err!r}")
                 finally:
                     with gate:
@@ -3897,12 +3917,8 @@ class WeftRouter:
                         late_run = state["late"]
                     done.set()
                 if late_run:
-                    self.log(f"{hook} {what}: the late hook finished after {time.monotonic() - started:.1f}s")
-                    if on_late:
-                        try:
-                            on_late()
-                        except Exception as err:
-                            self.log(f"{hook} {what}: cleanup after the late hook failed: {err!r}")
+                    self.log(f"{hook} {what}: the late hook finished after {time.monotonic() - entered:.1f}s")
+                    undo()
             finally:
                 # last: a freed slot means this call's work AND its cleanup are over
                 with self._late_lock:
@@ -3916,23 +3932,31 @@ class WeftRouter:
             with self._late_lock:
                 self._running -= 1
             self.log(f"{hook} {what}: could not start the hook thread ({err}); skipped")
-            return unanswered("Weft is busy checking other tool calls") if unanswered else None
-        done.wait(limit)
+            if on_skipped:
+                on_skipped()
+            return None
+        done.wait(max(0.0, entered + limit - time.monotonic()))
         with gate:
-            if state["done"]:
-                return state["value"]
-            call.late.set()
-            state["late"] = True
-            with self._late_lock:
-                self._late += 1
-        answer = unanswered("Weft's check of this call did not finish in time", late=True) if unanswered else None
+            finished = state["done"]
+            if not finished:
+                call.late.set()
+                state["late"] = True
+                with self._late_lock:
+                    self._late += 1
+        took = time.monotonic() - entered
+        if finished:
+            if took > SLOW_HOOK_S:
+                self.log(f"hook {hook} took {took:.1f}s: {call.spent(took)} ({what})")
+            return state["value"]
+        doing = call.doing
+        outcome = ("the tool runs without waiting (fail open), its Weft capture is dropped" if hook == "pre_tool_call"
+                   else "Hermes goes on without waiting (fail open)" if hook == "pre_verify"
+                   else "Hermes goes on without waiting; what it had not read by now is not reported")
+        self.log(f"hook {hook} took {took:.1f}s: {call.spent(took)} ({what}); still running after the {limit:g}s "
+                 f"deadline{f', in {doing[0]}' if doing else ''}; {outcome}")
         if hook == "pre_tool_call":
-            outcome = ("the call is refused (an enforce repo: fail closed)" if answer
-                       else "the tool runs without waiting (fail open), its Weft capture is dropped")
-        else:
-            outcome = "Hermes goes on without waiting; what it had not read by now is not reported"
-        self.log(f"{hook} {what}: still running after the {limit:g}s watchdog; {outcome}")
-        return answer
+            self._cleanup(undo)  # (may need a lock the stuck work holds: not on this thread)
+        return None
 
     def _pre_tool_call(self, tool_name: str, args: Optional[dict], **kw: Any) -> Optional[dict]:
         name = normalize_tool(tool_name)
@@ -3942,8 +3966,9 @@ class WeftRouter:
             if name in COMPLETION_TOOLS:
                 targets = self._live(session)
             else:
-                targets = [a for a in (self.adapter_for(r, session)
-                                       for r in self._repos(name, args, kw.get("task_id"), session)) if a]
+                with phase("routing"):
+                    targets = [a for a in (self.adapter_for(r, session)
+                                           for r in self._repos(name, args, kw.get("task_id"), session)) if a]
                 if name in WATCH_TOOLS:
                     # every repo this conversation works in snapshots its own worktrees around
                     # every terminal call, whatever the command names (WeftAdapter._pre_terminal)
@@ -3951,9 +3976,6 @@ class WeftRouter:
         except Exception as err:  # fail open
             self.log(f"route {name} failed open: {err!r}")
             return None
-        call = _HOOK_CALL.get()
-        if call is not None:  # the watchdog fails closed only for a call an enforce repo checks
-            call.enforce = any(a.cfg.mode == "enforce" for a in targets)
         for i, adapter in enumerate(targets):
             with hook_budget(share=len(targets) - i):  # each adapter's slice of the wide-capture time
                 block = adapter.pre_tool_call(tool_name=tool_name, args=args, **kw)
@@ -3967,15 +3989,17 @@ class WeftRouter:
             command = str(args.get("command") or args.get("code") or "")
             for adapter in self._live(session):
                 if adapter not in targets:
-                    adapter.watch_begin(str(kw.get("tool_call_id") or ""), command)
+                    with phase("heads"):
+                        adapter.watch_begin(str(kw.get("tool_call_id") or ""), command)
         return None
 
-    def post_tool_call(self, **kw: Any) -> None:
+    def post_tool_call(self, entered: Optional[float] = None, **kw: Any) -> None:
         name, call_id = normalize_tool(kw.get("tool_name")), str(kw.get("tool_call_id") or "")
-        def unanswered(why: str, late: bool = False) -> None:
+
+        def skipped() -> None:
             # No thread for this hook (``MAX_HOOK_THREADS`` alive): the call ran, but nothing
             # will diff it. Close what its pre hook opened, off this thread.
-            if late or name not in GUARDED_TOOLS:
+            if name not in GUARDED_TOOLS:
                 return
 
             def drop() -> None:
@@ -3987,16 +4011,15 @@ class WeftRouter:
         # Not under the late cap: a pre hook that ran left a before-picture and an open capture
         # window, and only this hook reports and closes them.
         self._guarded("post_tool_call", f"{name} {call_id[:40]}", lambda: self._post_tool_call(**kw),
-                      unanswered=unanswered, late_cap=False)
+                      entered=entered, on_skipped=skipped, late_cap=False)
 
     def _post_tool_call(self, **kw: Any) -> None:
         now = self._clock()
         live = self._live(self.session_key(kw))
-        with hook_budget(self.cfg.hook_budget_s):
-            for i, adapter in enumerate(live):
-                adapter.last_used = now  # a long tool call counts as use: idle starts when it ends
-                with hook_budget(share=len(live) - i):
-                    adapter.post_tool_call(**kw)
+        for i, adapter in enumerate(live):
+            adapter.last_used = now  # a long tool call counts as use: idle starts when it ends
+            with hook_budget(share=len(live) - i):
+                adapter.post_tool_call(**kw)
 
     def session_started(self, session_id: Any = "", **kw: Any) -> None:
         """A Hermes session began: open this session's Weft session for its checkout *now* (off the
@@ -4044,12 +4067,19 @@ class WeftRouter:
                 out, changed = r, True
         return out if changed else None
 
-    def pre_verify(self, **kw: Any) -> Optional[dict]:
-        for adapter in self._live(self.session_key(kw)):
-            r = adapter.pre_verify(**kw)
-            if r:
-                return r
-        return None
+    def pre_verify(self, entered: Optional[float] = None, **kw: Any) -> Optional[dict]:
+        asked = [a for a in self._live(self.session_key(kw)) if a.session and a.cfg.mode == "enforce"]
+        if not asked:
+            return None
+
+        def ask() -> Optional[dict]:
+            for adapter in asked:
+                r = adapter.pre_verify(**kw)
+                if r:
+                    return r
+            return None
+
+        return self._guarded("pre_verify", "", ask, entered=entered)
 
     def flush(self, timeout: float = 5.0, kw: Optional[Dict[str, Any]] = None) -> bool:
         """Wait (bounded) for deferred submissions: every adapter's, or one conversation's."""
@@ -4142,6 +4172,31 @@ def get_adapter() -> Optional[WeftRouter]:
             if _ADAPTER:
                 atexit.register(_ADAPTER.close)
             _LOADED = True
+    return _ADAPTER
+
+
+_LOADING: Optional[threading.Thread] = None
+
+
+def hook_adapter() -> Optional[WeftRouter]:
+    """``get_adapter`` for the tool hooks: the first load (config files, project folders) runs on
+    its own thread, and a hook waits at most ``HOOK_LOAD_WAIT_S`` for it. None: not loaded yet,
+    the call goes unobserved (fail open) and the load goes on for the next one."""
+    global _LOADING
+    if _LOADED and (_ADAPTER is not None or time.monotonic() - _LOAD_TRIED_AT < RELOAD_EVERY_S):
+        return get_adapter()  # nothing to load
+    if _setting("enabled", True) is False:
+        return None
+    loading = _LOADING
+    if loading is None or not loading.is_alive():
+        context = contextvars.copy_context()  # the caller's profile scope
+        loading = threading.Thread(target=lambda: context.run(get_adapter), name="weft-load", daemon=True)
+        try:
+            loading.start()
+        except RuntimeError:  # no thread to be had
+            return None
+        _LOADING = loading
+    loading.join(HOOK_LOAD_WAIT_S)
     return _ADAPTER
 
 

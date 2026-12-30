@@ -158,47 +158,48 @@ always runs `git status`, and a file whose ctime predates the call is never repo
 change. Cost of the cut: an edit an opaque call makes in a worktree that was cut goes unreported (the
 same as for a worktree the adapter never knew).
 
-**Hook watchdog (0.4.4).** The budget above only clamps git and gateway waits; on 2026-12-21 three
-chats running opaque `execute_code` calls at once (19 worktrees in one repo) still pushed one hook
-past 30 s, and Hermes then refused every tool call of every chat for a minute, `web_search`
-included. Now a tool Weft has nothing to capture or gate (anything but `write_file`, `patch`,
-`terminal`, `execute_code` and the kanban completion tools) returns from the hook at once, and
-both tool hooks run their work on a thread the router waits on for at most `hook_watchdog_s`
-(plugin setting, default 20 s, 0-25; 0 = off; a value that is not a number, NaN included, is the
-default). Past it the tool runs (fail open), the log says `still running after the 20s watchdog`,
-and when the late capture ends it is dropped, so it is never diffed against a tool run it did not
-precede. That holds for a call Hermes gave no id too, and for the after-call hook: when a
-`post_tool_call` passes the watchdog before it has read the after-picture, that picture is dropped
-whole and nothing is reported for the call, because Hermes may already be running the next tool
-call (cost: that call's changes and HEAD move go unreported, logged as `passed its watchdog before
-the after-picture was read`). In an enforce repo the call's changes are reported late instead
-(0.4.5): the coordinator's gates refuse the next commit or completion on what was reported, so a
-dropped report would be an unchecked change. Lines the next call wrote meanwhile may be in that
-report; they belong to the same change. The HEAD move is still dropped.
+**Hard deadline (0.4.4, reworked in 0.4.6).** The budget above is cooperative: it only shortens waits
+that ask it. On 2026-12-30 (load average 130-250) one `git status` with a 10 s limit came back after
+48 s and Hermes refused every tool call of every chat for a minute. So the hooks do not depend on it:
 
-Enforce repos fail closed instead. An edit, a kanban completion or a commit whose enforce-mode
-check did not answer within the watchdog is refused, not run unchecked; the message says to retry
-shortly and that it stays refused until Weft's earlier checks have finished. What counts as a
-commit here is an allowlist, since without a verdict the doubt goes against the call: a
-`terminal` call is not one only when every command in it is a program known to run no other
-program (`ls`, `cat`, `grep`, `find` without `-exec`...), written bare on one line without `$`
-or a backtick. Every `execute_code` call and everything else counts as a commit: any `git`
-command (`git status` too, since a pager, an external diff or an alias from the repo's config
-can make it run a program), `sh -c ...`, an interpreter, `make`, a script, a program the list
-does not know. Cost: in an enforce repo, an unlisted but
-harmless command whose check is late is refused too, with the same retry message. An
-error in the hook (as opposed to a late answer) still fails open, as every adapter error does. Which repos a call touches is known once the hook resolved them; before that (and
-for a hook that got no thread, below) any enforce repo in the config counts. Advise repos, and
-calls that cannot commit (`ls`, `cat notes.md`, `grep -r commit src/`), always fail open.
+- `pre_tool_call`, `post_tool_call` and `pre_verify` run their work on a plugin thread and return at
+  most `hook_watchdog_s` after Hermes called them (default 12 s; more than 20 s, 0 or anything that
+  is not a number is refused and means 12; Hermes's own limit is 30 s). `transform_tool_result`, and
+  `pre_tool_call` for tools Weft has nothing to do with (`read_file`, `web_search`...), do no git or
+  network work and give up on a plugin lock after 0.25 s. Only the first load of the plugin's config is
+  waited for (5 s at most, counted in the deadline).
+- **At the deadline the tool runs: fail open, enforce repos included**, the same as for an unreachable
+  gateway. (0.4.4 and 0.4.5 refused the call in an enforce repo. With one stuck check that refused
+  edits and most commands in every repo, which is the outage this exists to prevent.) The work is
+  abandoned: its verdict is dropped (nothing is blocked, no refusal is counted, no note is queued)
+  and its snapshots, HEAD watch and capture window are closed, so nothing is diffed against a
+  half-taken picture.
+- A `post_tool_call` that passes the deadline before it has read the after-picture reports nothing in
+  an advise repo, because Hermes may already be running the next tool call. An enforce repo reports
+  the call's changes late, from the background worker, so its gates still see them (lines the next
+  call wrote meanwhile may be in that report; they belong to the same change). If git does not
+  answer there either, they stay unreported. The HEAD move is dropped in every mode.
+- **No pile-up.** While an abandoned run is alive, new hooks get 0.8 s and leave wide worktrees out.
+  With 4 abandoned runs alive, new `pre_tool_call`s skip Weft altogether; at most 16 hook threads
+  exist at once. A `post_tool_call` that finds no thread drops the call's before-picture.
+- **Every git call** (`gitproc.py`) starts in its own process group with `GIT_OPTIONAL_LOCKS=0`, its
+  time counted from before it starts; past its limit the group is killed and a background thread
+  reaps it. At most 8 gits run at once per process, for all sessions and repos.
+- **Load shedding.** Above `shed_load_per_cpu` (1-minute load average per CPU, default 4, 0 = never)
+  an opaque call's wide capture is skipped, before and after the call. Worktrees the call names or
+  the session works in are still captured. Logged at most once a minute (`wide capture skipped: ...`).
 
-Hook threads are bounded when they start: at most 16 are alive at once (a slot is taken at the
-start and given back when the hook's work and cleanup ended), and while 4 hooks are late no new
-`pre_tool_call` gets a thread (logged once a minute). The 4 is a trip-wire, not a bound on late
-hooks: hooks already started when it trips can still go late, up to the 16. `post_tool_call` is not held back by late
-hooks, since only it reports and closes what its pre hook opened; if it finds no thread at all,
-the call's before-picture and capture window are dropped so they do not stay open. Other sessions' status files
-(`~/.cache/weft-hermes/status/`, one per session the machine ever ran) are parsed once per change
-instead of on every check, and files too old to matter are not opened.
+What to look for in the log: `hook pre_tool_call took 7.4s: capture 6.1s, gateway 1.0s, other 0.3s`
+for every hook over 2 s (`other` = lock waits and CPU time), with `still running after the 12s
+deadline, in capture` when it was abandoned.
+
+What is not checked when the deadline hits in an enforce repo: that one edit's pre-check, that one
+commit or completion gate. The coordinator still records the edit when `post_tool_call` reports it,
+so its diagnostics reach the agent with a later tool result and the next gate can refuse. Nothing
+new is stored or sent.
+
+Other sessions' status files (`~/.cache/weft-hermes/status/`, one per session the machine ever ran)
+are parsed once per change instead of on every check, and files too old to matter are not opened.
 
 Kanban worktrees join the Claude Code adapter: on `on_kanban_worker_spawned` the plugin checks
 whether the worker's workspace is a linked git worktree of a checkout with `.weft/claude.json`
@@ -225,7 +226,8 @@ Per repo: `modes` in the config (`{"weft": "enforce"}`), everything else `defaul
 
 ### Failure behaviour
 
-Fail open: transport errors, timeouts (4 s HTTP, 6 s analyzer) and bugs let the tool run; they are
+Fail open: transport errors, timeouts (4 s HTTP, 6 s analyzer), a hook that hit its deadline (enforce
+repos too) and bugs let the tool run; they are
 logged to `~/.cache/weft-hermes/<profile>.log`. (Hermes fails a *timed-out* `pre_tool_call` closed,
 which is why everything is bounded well under `plugins.hook_callback_timeout`.) A **circuit
 breaker** per gateway URL (shared by all repo sessions in the process) opens on a transport error

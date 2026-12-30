@@ -31,10 +31,16 @@ import subprocess
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
+try:
+    from .gitproc import run_git
+except ImportError:  # imported top-level
+    from gitproc import run_git  # type: ignore
+
 CONFIG_REL = os.path.join(".weft", "claude.json")
 LAUNCHER_REL = os.path.join(".weft", "bin", "weft")
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")  # fullmatch: no trailing newline
 INSTALL_TIMEOUT_S = 30.0
+GIT_TIMEOUT_S = 10.0
 
 
 def linked_main(worktree: str) -> Optional[str]:
@@ -96,13 +102,8 @@ def tracks_weft_dir(main: str) -> bool:
     """True when git tracks anything under ``main/.weft`` (or cannot tell). The adapter install
     writes ``.weft/`` locally and keeps it out of git; a ``.weft/bin/weft`` that came with the
     repo's own content (a clone) is not the user's choice and is never run."""
-    try:
-        out = subprocess.run(["git", "-C", main, "ls-files", "--", ".weft"], capture_output=True, text=True,
-                             timeout=10, stdin=subprocess.DEVNULL,
-                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return out.returncode != 0 or bool(out.stdout.strip())
+    out = run_git(main, "ls-files", "--", ".weft", timeout=GIT_TIMEOUT_S)
+    return out is None or out.returncode != 0 or bool(out.stdout.strip())
 
 
 def plan_join(worktree: str, task_id: str) -> Optional[Dict[str, Any]]:

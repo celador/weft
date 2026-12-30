@@ -52,7 +52,6 @@ import fcntl
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import urllib.error
@@ -62,6 +61,11 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+try:
+    from .gitproc import run_git
+except ImportError:  # run as a plain script, or imported top-level: the plugin dir is on sys.path
+    from gitproc import run_git  # type: ignore
 
 NS = uuid.UUID("6f1b2c1e-9d7a-4c55-8a3e-5e2f0d7a1b10")  # uuid5 namespace for land op ids
 SUMMARY_KINDS = "edit,claim,land,checkpoint"
@@ -248,16 +252,8 @@ TIMEOUT_CLAMP: Callable[[float], float] = _no_clamp
 def git(repo_dir: Any, *args: str, timeout: float = 10.0) -> Optional[str]:
     """stdout of a git command, None on any failure (never raises; None at once when the
     calling hook's time budget is spent)."""
-    timeout = TIMEOUT_CLAMP(timeout)
-    if timeout <= 0:
-        return None
-    try:
-        # GIT_OPTIONAL_LOCKS=0: a read-only call killed by the timeout must not leave index.lock behind.
-        out = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, text=True, timeout=timeout,
-                             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-        return out.stdout if out.returncode == 0 else None
-    except Exception:
-        return None
+    out = run_git(repo_dir, *args, timeout=TIMEOUT_CLAMP(timeout))
+    return out.stdout if out is not None and out.returncode == 0 else None
 
 
 def _ref_exists(git_dir: Any, ref: str) -> bool:
@@ -295,15 +291,7 @@ def trunk_tips(git_dir: Any, branch: Optional[str]) -> Dict[str, str]:
 
 
 def is_ancestor(git_dir: Any, sha: str, tip: str) -> bool:
-    timeout = TIMEOUT_CLAMP(10.0)
-    if timeout <= 0:
-        return False
-    try:
-        return subprocess.run(["git", "-C", str(git_dir), "merge-base", "--is-ancestor", sha, tip],
-                              capture_output=True, timeout=timeout,
-                              env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).returncode == 0
-    except Exception:
-        return False
+    return git(git_dir, "merge-base", "--is-ancestor", sha, tip) is not None
 
 
 def commit_time(git_dir: Any, sha: str) -> Optional[float]:
@@ -523,6 +511,12 @@ def work_candidates(git_dir: Any, s: dict, hints: List[str]) -> List[Tuple[str, 
     return out
 
 
+def awaits_commit(s: dict) -> bool:
+    """No checkpoint after the change's last edit can be its own commit, by the log alone (no git
+    call): ``work_candidates`` without hints is empty whatever the checkout holds."""
+    return not any(seq > s["last_work"] and work is not False for seq, _sha, _ts, work in s["cands"])
+
+
 def newest_work_commit(git_dir: Any, s: dict, hints: List[str]) -> Optional[str]:
     """The newest of ``work_candidates`` (no trunk or ownership check)."""
     cands = work_candidates(git_dir, s, hints)
@@ -682,6 +676,15 @@ def sweep(gw: Gateway, repo: str, git_dir: Any, *, trunk: Optional[str] = None,
             continue
         if not s["last_work"] or (s["last_land"] > s["last_work"] and change not in hints):
             continue  # nothing open: not worth a line in every report
+        if change not in hints and awaits_commit(s):
+            # Nothing on trunk can change this answer, only a new commit of its own: a checkpoint
+            # its session posts when its worktree's HEAD moves. Reported once, then left alone
+            # until then (one trunk move used to log a line for each of 60+ such changes).
+            if s.get("waiting"):
+                continue
+            s["waiting"] = True
+        else:
+            s.pop("waiting", None)
         decision, reason, sha, ref = decide(repo, change, s, git_dir, tips, hints.get(change), lands)
         r: Dict[str, Any] = {"repo": repo, "change": change, "result": decision, "reason": reason}
         if sha:

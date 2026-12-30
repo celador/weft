@@ -257,6 +257,24 @@ class Sweep(TmpCase):
         self.assertEqual(gw.posts, [])
         self.assertEqual(out[0]["reason"], "no commit recorded after its last edit")
 
+    def test_a_change_waiting_for_a_commit_is_reported_once_until_it_has_one(self):
+        gw, state = FakeGW(), {}
+        gw.add("edit", CHANGE)
+        first = L.sweep(gw, REPO, self.r, state=state)
+        self.assertEqual([r["reason"] for r in first], ["no commit recorded after its last edit"])
+        state = json.loads(json.dumps(state))  # (kept in a file between runs)
+        commit(self.r, "other.txt")  # trunk moves: nothing to do with this change
+        self.assertEqual(L.sweep(gw, REPO, self.r, state=state), [])
+        gw.add("edit", CHANGE)  # more edits, still no commit of its own
+        self.assertEqual(L.sweep(gw, REPO, self.r, state=state), [])
+        s, _ = self.merged_branch()  # its worktree's HEAD moves: a checkpoint, already on trunk
+        gw.add("checkpoint", CHANGE, {"sha": s, "x_work": True})
+        self.assertEqual([r["result"] for r in L.sweep(gw, REPO, self.r, state=state)], ["landed"])
+        gw.add("edit", CHANGE)  # reopened: a new wait, reported again
+        self.assertEqual([r["result"] for r in L.sweep(gw, REPO, self.r, state=state)], ["skip"])
+        # a session's own commit (a hint) is looked at whatever the state says
+        self.assertEqual(len(L.sweep(gw, REPO, self.r, state=state, hints={CHANGE: [s]})), 1)
+
     def test_checkout_of_trunk_is_not_work(self):
         # HEAD moved onto trunk by a checkout: x_work false -> never a reason to land
         gw = FakeGW()
