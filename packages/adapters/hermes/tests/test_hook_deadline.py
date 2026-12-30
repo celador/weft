@@ -38,7 +38,7 @@ from weft.wcp import WcpClient  # noqa: E402
 
 LIMIT = 1.5          # the deadline used here
 SLACK = 1.0          # what a loaded test machine may add to a wait
-SLEEP = "61.0737"    # the stuck git's sleep: a value nothing else on the machine uses
+SLEEP = f"61.{os.getpid():07d}"  # the stuck git's sleep: a value no other process (or test run) uses
 
 
 def processes() -> list:
@@ -197,7 +197,7 @@ class StuckTests(DeadlineCase):
         server.bind(("127.0.0.1", 0))
         server.listen(16)
         url = f"http://127.0.0.1:{server.getsockname()[1]}"
-        r = self.make_router(client=lambda cfg: WcpClient(url, "t", cfg.repo, timeout=20.0),
+        r = self.make_router(client=lambda cfg: WcpClient(url, "t", cfg.repo, timeout=4.0),
                              modes={"alpha": "enforce"})
         self.assert_in_time(r, self.edit(), self.terminal())
         r.adapter_for("alpha", "").session = "s1"  # an open session: now the gates ask the gateway too
