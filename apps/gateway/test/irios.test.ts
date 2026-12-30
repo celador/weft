@@ -92,11 +92,12 @@ async function forkToken(a: MemoryArtifacts, fork: string) {
 }
 
 /** Simulate ProcessRevision's result for a revision (what weft-workflows writes to D1). */
-async function processed(e: Env, change: string, sha: string, onto: string, opts: { status?: string; rebased?: string; tests?: "pass" | "fail" } = {}) {
+async function processed(e: Env, change: string, sha: string, onto: string, opts: { status?: string; rebased?: string; tests?: "pass" | "fail"; error?: string } = {}) {
   await e.WEFT_DB!.prepare(`UPDATE revisions SET status = ?, onto_sha = ?, rebased_sha = ?, layer = 'none', processed_at = ? WHERE change_id = ? AND sha = ?`)
     .bind(opts.status ?? "processed", onto, opts.rebased ?? sha, Date.now(), change, sha)
     .run();
   if (opts.tests) await e.WEFT_DB!.prepare(`INSERT INTO evidence (change_id, sha, kind, status, data, created_at) VALUES (?, ?, 'test', ?, '{}', ?)`).bind(change, sha, opts.tests, Date.now()).run();
+  if (opts.error) await e.WEFT_DB!.prepare(`INSERT INTO evidence (change_id, sha, kind, status, data, created_at) VALUES (?, ?, 'rebase', 'fail', ?, ?)`).bind(change, sha, JSON.stringify({ status: "error", error: opts.error }), Date.now()).run();
 }
 
 describe("dual Artifacts namespaces (weft + irios)", () => {
@@ -283,6 +284,14 @@ describe("Irios runs API", () => {
     };
     expect((await go("t_t1", { tests: "fail" })).v).toMatchObject({ allow: false, reason: "tests_failed" });
     expect((await go("t_t2", { status: "conflict" })).v).toMatchObject({ allow: false, reason: "conflict" });
+    // A failed revision names the error ProcessRevision recorded (redacted, bounded), not only `failed`.
+    const fake = "ab1".repeat(5);
+    const bad = await go("t_t4", { status: "failed", error: `sandbox run failed: boom api_key="${fake}" ${"x".repeat(2000)}` });
+    expect(bad.v).toMatchObject({ allow: false, reason: "failed" });
+    expect(bad.v.detail).toMatch(/^ProcessRevision failed on [0-9a-f]{12} \(layer none\): sandbox run failed: boom /);
+    expect(bad.v.detail).not.toContain(fake);
+    expect(bad.v.detail!.length).toBeLessThan(700);
+    expect((await go("t_t5", { status: "failed" })).v.detail).toMatch(/^ProcessRevision failed on [0-9a-f]{12} \(layer none\)$/);
     const up = await go("t_t3", {});
     expect(up.v).toMatchObject({ allow: true, trunkSha: p.base, sha: up.sha, ref: "refs/heads/wt/t_t3" });
   });

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { agentRun, buildPrompt, harnessCommand, parseOutcome, redact, validateSpec } from "../image/agent-run.mjs";
+import { agentRun, buildPrompt, harnessCommand, parseOutcome, redact, redactValue, validateSpec } from "../image/agent-run.mjs";
 import { commitMessage, fakeHarnessBin, forkHead, trunkAndFork } from "./helpers";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -61,6 +61,16 @@ describe("agent-run.mjs units", () => {
     expect(redact("Authorization: Bearer abc.def")).toBe("Authorization: Bearer ***");
     expect(redact("key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA")).toBe("key sk-***");
     expect(redact("my-secret-value here", ["my-secret-value"])).toBe("*** here");
+    expect(redactValue({ a: ['say "Authorization: Bearer test-token"', 1, null], "my-secret-value": true }, ["my-secret-value"])).toEqual({ a: ['say "Authorization: Bearer ***"', 1, null], "***": true });
+  });
+
+  it("runner.log stays one valid JSON object per line when a logged string quotes an Authorization header", async () => {
+    const { dir } = await runDir({ run: "run-q", harness: "script", command: ["sh", "-c", 'echo "Authorization: Bearer test-token"'] });
+    expect(await agentRun(dir, { env: { ...process.env } })).toMatchObject({ state: "succeeded" });
+    const text = await readFile(join(dir, "runner.log"), "utf8");
+    const steps = text.trim().split("\n").map((l) => JSON.parse(l) as { step: string; argv?: string[] });
+    expect(steps.find((x) => x.step === "harness_start")?.argv?.at(-1)).toBe('echo "Authorization: Bearer ***"');
+    expect(text).not.toContain("test-token");
   });
 });
 

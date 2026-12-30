@@ -5,14 +5,15 @@
 //   start(request) -> container start (cold) or reuse (warm) -> readiness probe -> outbound
 //   intercepts -> write spec.json -> launch agent-run.mjs detached -> state "running"
 //   tick()         -> ship new log bytes to R2 as numbered chunks -> on result.json: final
-//                     status to R2, state "succeeded"/"failed", report callback
+//                     status to R2, state "succeeded"/"failed", report callback. An error here is
+//                     retried, then ends the run as "failed" with the reason (never stuck "running")
 //   kill()         -> SIGTERM the run's process group
 //
 // Timings recorded per run (the cold-start measurement): requested_at, container_start_at,
 // ready_at (cold_start_ms = ready_at - container_start_at, 0 when warm), launched_at,
 // finished_at, plus agent-run's clone/adapter/agent/push durations.
 
-import { randomRunId, redact, splitRequest, validateRunRequest, type ContainerSpec, type RunRequest, type RunSecrets } from "./spec";
+import { randomRunId, redact, redactValue, splitRequest, validateRunRequest, type ContainerSpec, type RunRequest, type RunSecrets } from "./spec";
 
 export interface ExecOutputLike {
   stdout: ArrayBuffer;
@@ -79,8 +80,13 @@ interface Persisted {
   spec: ContainerSpec;
   secrets: RunSecrets;
   offsets: Record<string, number>;
+  /** Consecutive ticks that threw while shipping logs or reading the result. */
+  tick_errors?: number;
   report?: string;
 }
+
+/** A tick error (R2 or container hiccup, half-written result.json) is retried this often before the run fails. */
+const MAX_TICK_ERRORS = 10;
 
 export const STREAMS = ["runner.log", "agent.stdout.log", "agent.stderr.log"] as const;
 const CA = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
@@ -265,30 +271,52 @@ export class RunController {
       await this.finalize(p);
       return null;
     }
-    const dir = this.runDir(s.run);
-    await this.shipLogs(p, dir);
-    const r = await this.exec(["sh", "-c", 'cat "$1/result.json" 2>/dev/null || true', "_", dir]);
-    const text = dec.decode(r.stdout).trim();
-    if (text) {
-      await this.shipLogs(p, dir, true); // drain the tail written just before result.json
-      let result: Record<string, unknown>;
-      try {
-        result = JSON.parse(text) as Record<string, unknown>;
-      } catch {
+    let done: Persisted | null;
+    try {
+      done = await this.collect(p);
+      if (done) await this.save(done);
+    } catch (e) {
+      p.tick_errors = (p.tick_errors ?? 0) + 1;
+      if (p.tick_errors < MAX_TICK_ERRORS) {
         await this.save(p);
-        return 1000; // partially visible; next tick
+        return 1000 * p.tick_errors;
       }
-      s.result = JSON.parse(redact(JSON.stringify(result), [p.secrets.git_token, p.secrets.weft_token])) as Record<string, unknown>;
-      s.state = result.state === "succeeded" ? "succeeded" : "failed";
+      s.state = "failed";
+      s.error = redact(`reading the run's result failed ${p.tick_errors} times: ${String((e as Error)?.message ?? e)}`, [p.secrets.git_token, p.secrets.weft_token]).slice(0, 1000);
       s.timings.finished_at = this.d.now();
-      const t = (result.timings ?? {}) as Record<string, number>;
-      for (const [k, v] of Object.entries(t)) if (typeof v === "number") s.timings[`agent_run.${k}`] = v;
       await this.save(p);
       await this.finalize(p);
       return null;
     }
+    if (done) {
+      await this.finalize(done);
+      return null;
+    }
+    delete p.tick_errors;
     await this.save(p);
     return 5000;
+  }
+
+  /** Ship logs and read result.json: the finished run (a copy; `p` keeps only the log offsets), or null while it runs. */
+  private async collect(p: Persisted): Promise<Persisted | null> {
+    const dir = this.runDir(p.status.run);
+    await this.shipLogs(p, dir);
+    const r = await this.exec(["sh", "-c", 'cat "$1/result.json" 2>/dev/null || true', "_", dir]);
+    const text = dec.decode(r.stdout).trim();
+    if (!text) return null;
+    await this.shipLogs(p, dir, true); // drain the tail written just before result.json
+    const result = JSON.parse(text) as Record<string, unknown>;
+    const timings = { ...p.status.timings, finished_at: this.d.now() } as RunStatus["timings"];
+    for (const [k, v] of Object.entries((result.timings ?? {}) as Record<string, unknown>)) if (typeof v === "number") timings[`agent_run.${k}`] = v;
+    return {
+      ...p,
+      status: {
+        ...p.status,
+        state: result.state === "succeeded" ? "succeeded" : "failed",
+        result: redactValue(result, [p.secrets.git_token, p.secrets.weft_token]) as Record<string, unknown>,
+        timings,
+      },
+    };
   }
 
   /** Ship new bytes per stream. Normal ticks cap at 8 chunks per stream; `drain` (final flush) reads to EOF. */

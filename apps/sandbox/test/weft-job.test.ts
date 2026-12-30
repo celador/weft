@@ -311,4 +311,18 @@ describe("weft-job helpers", () => {
     expect(JSON.stringify(r)).not.toContain(secret);
     expect(await readFile(join(r.workdir, ".git", "config"), "utf8")).not.toContain(secret);
   });
+
+  it("a conflict note about a file named like an Authorization header is logged masked, not a crash", async () => {
+    const w = await world();
+    const f = await w.fork();
+    const file = 'docs/"Authorization: Bearer test-token".md';
+    await w.commit(f, { [file]: "ours\n" }, "ours");
+    await w.commit(w.trunk, { [file]: "theirs\n" }, "theirs");
+    const notes: unknown[] = [];
+    const r = await runJob({ job: "rebase", trunk: { remote: w.trunk }, fork: { remote: f } }, { log: (o) => void notes.push(o) });
+    expect(r.status).toBe("conflict");
+    expect(notes.map((n) => (n as { step: string }).step)).toContain("conflict");
+    expect(JSON.stringify(notes)).toContain("Authorization: Bearer ***");
+    expect(JSON.stringify(notes)).not.toContain("test-token");
+  });
 });

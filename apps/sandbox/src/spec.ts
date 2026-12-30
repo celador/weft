@@ -150,14 +150,25 @@ export function splitRequest(r: RunRequest, run: string, aiGatewayBase: string |
   return { spec, secrets };
 }
 
-/** Never let a token leave through status/log output. */
+// The token stops before the backslashes of an escaped quote (`\"`), so redacting JSON text (log chunks) keeps it valid.
+const AUTH_HEADER = /(authorization:\s*(bearer|basic)\s+)(?:[^\s"'\\]|\\+(?![\\"']|$))+/gi;
+
+/** Never let a token leave through status/log output. For anything structured use `redactValue`, never JSON text. */
 export function redact(s: string, extra: Array<string | undefined> = []): string {
   let out = s;
   for (const x of extra) if (x && x.length >= 8) out = out.split(x).join("***");
   return out
     .replace(/art_v1_[0-9a-f]{16,}(\?expires=\d+)?/g, "art_v1_***")
-    .replace(/(authorization:\s*(bearer|basic)\s+)[^\s"']+/gi, "$1***")
+    .replace(AUTH_HEADER, "$1***")
     .replace(/sk-(ant-)?[A-Za-z0-9_-]{16,}/g, "sk-***");
+}
+
+/** `redact` on every string (and key) inside a JSON value. */
+export function redactValue(v: unknown, extra: Array<string | undefined> = []): unknown {
+  if (typeof v === "string") return redact(v, extra);
+  if (Array.isArray(v)) return v.map((x) => redactValue(x, extra));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [redact(k, extra), redactValue(x, extra)]));
+  return v;
 }
 
 export function randomRunId(): string {
