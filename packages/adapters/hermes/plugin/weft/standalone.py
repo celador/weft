@@ -51,12 +51,30 @@ def clamp_seconds(value: Any, default: float, low: float, high: float) -> float:
     """A seconds setting from a config: ``value`` clamped to ``low``..``high``. ``default`` for
     what is not a number: None, a blank, a boolean (JSON ``true`` is not one second), text that
     does not parse, and NaN (min/max would pass it through). The one parser of such settings, for
-    the plugin settings here and the adapter-config file (``adapter.watchdog_seconds``)."""
+    the plugin settings here and the adapter-config file (legacy_config.py)."""
     try:
         v = float(value) if not isinstance(value, bool) and value not in ("", None) else default
     except (TypeError, ValueError, OverflowError):  # (a JSON integer too large for a float)
         v = default
     return min(max(v, low), high) if v == v else default
+
+
+HOOK_DEADLINE_DEFAULT_S = 12.0
+HOOK_DEADLINE_MAX_S = 20.0  # well under Hermes's own 30 s limit (``plugins.hook_callback_timeout``)
+SHED_LOAD_DEFAULT = 4.0
+
+
+def deadline_seconds(value: Any) -> float:
+    """``hook_watchdog_s``: more than 0 and at most ``HOOK_DEADLINE_MAX_S``. Anything else is
+    refused and the default is used, not the nearest bound: there is no way to switch the
+    deadline off or to move it near Hermes's limit."""
+    v = clamp_seconds(value, HOOK_DEADLINE_DEFAULT_S, 0.0, float("inf"))
+    return v if 0.0 < v <= HOOK_DEADLINE_MAX_S else HOOK_DEADLINE_DEFAULT_S
+
+
+def shed_load(value: Any) -> float:
+    """``shed_load_per_cpu``: load average per CPU above which wide captures are skipped (0: never)."""
+    return clamp_seconds(value, SHED_LOAD_DEFAULT, 0.0, 1000.0)
 
 
 @dataclass
@@ -70,7 +88,8 @@ class Settings:
     trusted_gateways: List[str] = field(default_factory=list)
     analyzer: str = ""
     capture_budget_s: float = 8.0
-    hook_watchdog_s: float = 20.0
+    hook_watchdog_s: float = HOOK_DEADLINE_DEFAULT_S
+    shed_load_per_cpu: float = SHED_LOAD_DEFAULT
 
     @staticmethod
     def read(get: Callable[[str, Any], Any]) -> "Settings":
@@ -94,7 +113,8 @@ class Settings:
             project_dirs=items("project_dirs"), gateway_url=norm_url(text("gateway_url")),
             repo=text("repo"), agent=text("agent"), trusted_gateways=items("trusted_gateways"),
             analyzer=text("analyzer"), capture_budget_s=seconds("capture_budget_s", 8.0, 0.5, 20.0),
-            hook_watchdog_s=seconds("hook_watchdog_s", 20.0, 0.0, 25.0))
+            hook_watchdog_s=deadline_seconds(get("hook_watchdog_s", None)),
+            shed_load_per_cpu=shed_load(get("shed_load_per_cpu", None)))
 
 
 def _read_text(path: str, limit: int = 8192) -> Optional[str]:

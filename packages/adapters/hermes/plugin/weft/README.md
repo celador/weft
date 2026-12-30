@@ -71,7 +71,8 @@ Peers shown by the pane/tools are Hermes processes visible on this host, not a g
   In-flight soft-claim overlaps remain **warnings**, not blanket file locks. Terminal/V4A edits are
   observed after execution, not prevented. Commit/task-completion interception refuses while errors
   remain; a third repeated refusal is an explicit retreat/release, not an unbreakable policy gate.
-- **Fail open:** an unavailable gateway does not stop coding. Status marks it unreachable;
+- **Fail open:** an unavailable gateway, or a machine too busy for Weft to answer within `hook_watchdog_s`
+  (12 s), does not stop coding, in enforce mode either. Status marks it unreachable;
   a circuit breaker avoids repeated slow requests. This is coordination, not a security boundary.
 - **Analysis:** bundled standard-library Python AST analysis produces declaration keys, signature/body
   changes and heuristic in-checkout import dependencies. Other languages use whole-file keys

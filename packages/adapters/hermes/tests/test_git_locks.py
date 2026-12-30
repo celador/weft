@@ -17,11 +17,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "plugin"))
 
-from weft import adapter, land, worktrees  # noqa: E402
+from weft import adapter, gitproc, land, worktrees  # noqa: E402
 
 STUB = """#!/bin/sh
 # usage: git -C <dir> ...  (takes the index lock like a refreshing git, unless told not to)
@@ -75,20 +76,15 @@ class KilledReadOnlyGitCase(unittest.TestCase):
         self.assertFalse(self.lock.exists())
 
     def test_ls_files_checks(self) -> None:
-        # both ls-files helpers time out (10 s) in real use; shorten it by patching subprocess.run's timeout
-        import subprocess
-        real = subprocess.run
+        # both ls-files helpers time out after 10 s in real use: shortened here
+        real = gitproc.run_git
 
         def quick(*a, **kw):
-            kw["timeout"] = 0.5
-            return real(*a, **kw)
+            return real(*a, **{**kw, "timeout": 0.5})
 
-        subprocess.run = quick
-        try:
-            adapter._git_tracks(str(self.repo), "x")
-            worktrees.tracks_weft_dir(str(self.repo))
-        finally:
-            subprocess.run = real
+        with mock.patch.object(adapter, "run_git", quick), mock.patch.object(worktrees, "run_git", quick):
+            self.assertTrue(adapter._git_tracks(str(self.repo), "x"))
+            self.assertTrue(worktrees.tracks_weft_dir(str(self.repo)))
         self.assertFalse(self.lock.exists())
 
 

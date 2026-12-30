@@ -103,7 +103,7 @@ class WatchdogTests(WatchdogCase):
         took = time.monotonic() - t0
         self.assertIsNone(out, "fail open: the tool runs")
         self.assertLess(took, 1.5, f"returned after {took:.2f} s")
-        self.assertIn("still running after the 0.5s watchdog", self.log_text())
+        self.assertIn("still running after the 0.5s deadline", self.log_text())
         self.assertEqual(r._late, 1)
         # the tool runs and ends while the capture is still going
         (self.wt / "src" / "late.md").write_text("hi\n")
@@ -169,26 +169,26 @@ class WatchdogTests(WatchdogCase):
         t0 = time.monotonic()
         r.post_tool_call(tool_name="terminal", args={"command": "ls"}, tool_call_id="c1")
         self.assertLess(time.monotonic() - t0, 1.0)
-        self.assertIn("post_tool_call terminal c1: still running", self.log_text())
+        self.assertRegex(self.log_text(), r"hook post_tool_call took .*\(terminal c1\); still running")
 
-    def test_watchdog_zero_runs_the_hook_inline(self):
+    def test_the_deadline_cannot_be_switched_off(self):
         r = self.make_router(hook_watchdog_s=0)
         seen = []
         r._pre_tool_call = lambda *a, **kw: seen.append(threading.current_thread()) or None
         r.pre_tool_call(tool_name="terminal", args={"command": "ls"}, tool_call_id="c1")
-        self.assertEqual(seen, [threading.current_thread()])
+        self.assertNotEqual(seen, [threading.current_thread()], "0 is refused: the hook still runs on its own thread")
 
     def test_the_default_watchdog_ends_well_before_hermes_fails_the_hook_closed(self):
         self.assertLessEqual(weft_adapter.Config(url="", repo="", token="", agent="", profile="",
-                                                 roots=[]).hook_watchdog_s, 20.0)
-        for raw, want in ((None, 20.0), ("", 20.0), ("x", 20.0), (0, 0.0), (999, 25.0), ("7", 7.0)):
+                                                 roots=[]).hook_watchdog_s, 12.0)
+        for raw, want in ((None, 12.0), ("", 12.0), ("x", 12.0), (0, 12.0), (999, 12.0), ("7", 7.0)):
             st = standalone.Settings.read(lambda k, d=None, raw=raw: {"hook_watchdog_s": raw}.get(k, d))
             self.assertEqual(st.hook_watchdog_s, want, raw)
 
     def test_the_adapter_config_file_sets_the_watchdog(self):
         path = self.tmp / "hermes-adapter.json"
         base = {"url": "http://fake", "agents": {"test": {"agent": "hermes-test", "tokens": {"alpha": "ta"}}}}
-        for raw, want in ((None, 20.0), (3, 3.0), (99, 25.0), (-1, 0.0)):
+        for raw, want in ((None, 12.0), (3, 3.0), (99, 12.0), (-1, 12.0)):
             cfg = dict(base, **({} if raw is None else {"hook_watchdog_s": raw}))
             path.write_text(json.dumps(cfg))
             self.assertEqual(legacy_config.load(path, "test").hook_watchdog_s, want, raw)
@@ -197,95 +197,43 @@ class WatchdogTests(WatchdogCase):
 class ReviewFindingTests(WatchdogCase):
     """What the first version of the watchdog got wrong (PR review)."""
 
-    # -- enforce repos fail closed ------------------------------------------------------------
+    # -- enforce repos fail open at the deadline, like for an unreachable gateway (0.4.6) --------
 
     def edit(self, r, path, call_id="e1"):
         return r.pre_tool_call(tool_name="write_file", args={"path": str(path), "content": "two\n"},
                                tool_call_id=call_id)
 
-    def test_an_enforce_edit_that_passes_the_watchdog_is_refused_not_run_unchecked(self):
+    def test_enforce_repos_fail_open_too(self):
         r = self.make_router(hook_watchdog_s=0.3, modes={"alpha": "enforce"})
         self.stall("_pre_tool_call")
-        t0 = time.monotonic()
-        out = self.edit(r, self.alpha / "src" / "a.md")
-        self.assertLess(time.monotonic() - t0, 1.5)
-        self.assertEqual((out or {}).get("action"), "block", "the unchecked edit must not run")
-        self.assertIn("Retry it shortly", out["message"])
-        self.assertNotIn("hook", out["message"], "plain words for the agent, no adapter internals")
-        self.assertIn("the call is refused (an enforce repo: fail closed)", self.log_text())
+        self.assertIsNone(self.edit(r, self.alpha / "src" / "a.md"))
+        self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && git commit -qm x"},
+                                          tool_call_id="g1"))
+        self.assertIsNone(r.pre_tool_call(tool_name="kanban_complete", args={}, tool_call_id="k1"))
+        self.assertIn("the tool runs without waiting (fail open)", self.log_text())
         self.release.set()
         self.assertTrue(self.settle())
-        self.assertEqual(r.adapter_for("alpha", "").pending, {}, "nothing is kept for a call that never ran")
+        self.assertEqual(r.adapter_for("alpha", "").pending, {}, "nothing is kept for them")
 
-    def test_enforce_fails_closed_for_a_commit_and_a_completion_but_not_a_plain_command(self):
-        r = self.make_router(hook_watchdog_s=0.2, modes={"alpha": "enforce"})
-        self.stall("_pre_tool_call")
-        commit = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && git commit -qm x"},
-                                 tool_call_id="g1")
-        self.assertEqual((commit or {}).get("action"), "block")
-        done = r.pre_tool_call(tool_name="kanban_complete", args={}, tool_call_id="k1")
-        self.assertEqual((done or {}).get("action"), "block")
-        for i, spelt in enumerate(("git ci -qm x", 'git co""mmit -qm x', "g\\it commit -qm x", "'git' -c a.b=c ci",
-                                   "$'\\x67it' ci -m x", "sh -c 'git ci -m x'", "/usr/bin/git -C . commit -qm x",
-                                   "X=commit; git $X", "git status; git ci", "git 'unbalanced",
-                                   """sh -c "g'i't ci -m x\"""", "python3 -c \"run(['gi'+'t','ci'])\"",
-                                   "env A=1 bash -c 'x'", "eval gi''t ci", "echo ci | xargs git", ". ./ship.sh",
-                                   """perl5.36 -e 'system("git commit -m x")'""", "lua5.4 -e x", "pypy3 -c x",
-                                   """gawk 'BEGIN{system("git ci")}'""", "env -S 'git ci -m x'", "make release",
-                                   "./ship.sh", "ls\ngit ci", "ls;>f git ci", "cat <(git ci)", "PATH=/x ls",
-                                   "git -c core.fsmonitor=./x status", "find . -name x -exec git ci ;",
-                                   "/tmp/ls", "sort --compress-program=x f", "git --git-dir=.git ci", "git",
-                                   "git status", "git log --grep=commit", "git -C . diff --stat", "git -p log",
-                                   "git log -p --ext-diff HEAD", "git --exec-path=/x status",
-                                   "git --config-env=core.pager=X log")):
-            out = r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {spelt}"},
-                                  tool_call_id=f"g2{i}")
-            self.assertEqual((out or {}).get("action"), "block", f"an aliased or quoted commit: {spelt}")
-        code = r.pre_tool_call(tool_name="execute_code", args={"code": "run(['g' + 'it', 'ci'])"}, tool_call_id="x1")
-        self.assertEqual((code or {}).get("action"), "block", "code is never parsed: it may commit")
-        for i, plain in enumerate(("ls", "grep -r commit src/", "echo ''", "grep -r '' src/",
-                                   "echo 'commit'", "cat ~/github/notes.md",
-                                   'echo "use git here"', "ls . src", "grep -r exec src/", "ls /bin/sh",
-                                   "grep node package.json", "echo source", "ls -la 2>&1 | head -5",
-                                   "find . -name '*.md' > /dev/null; ls", "'l's -la", "echo x >> notes.md")):
-            self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": f"cd {self.alpha} && {plain}"},
-                                              tool_call_id=f"t{i}"), f"cannot commit, so fails open: {plain}")
-
-    def test_advise_repos_still_fail_open(self):
-        r = self.make_router(hook_watchdog_s=0.2)
-        self.stall("_pre_tool_call")
-        self.assertIsNone(self.edit(r, self.alpha / "src" / "a.md"))
-
-    def test_an_edit_resolved_to_an_advise_repo_fails_open_beside_an_enforce_repo(self):
-        r = WeftRouter(self.config({"alpha": "ta", "beta": "tb"}, modes={"alpha": "enforce"},
-                                   hook_watchdog_s=0.3), client_factory=lambda cfg: FakeClient(), heartbeat=False)
-        self.router = r
-        beta = r.adapter_for("beta", "")
-        self.stall_method(beta, "pre_tool_call")  # stuck after the call resolved to beta (advise)
-        self.assertIsNone(self.edit(r, self.gh / "beta" / "src" / "a.md"),
-                          "the repo is known and it is advise: no reason to refuse")
-
-    def test_an_enforce_edit_is_refused_while_no_hook_thread_is_to_be_had(self):
+    def test_enforce_fails_open_while_no_hook_thread_is_to_be_had(self):
         r = self.make_router(hook_watchdog_s=0.2, modes={"alpha": "enforce"})
         self.stall("_pre_tool_call")
         for i in range(MAX_LATE_HOOKS):
             r.pre_tool_call(tool_name="terminal", args={"command": "ls"}, tool_call_id=f"c{i}")
         t0 = time.monotonic()
-        out = self.edit(r, self.alpha / "src" / "a.md")
+        self.assertIsNone(self.edit(r, self.alpha / "src" / "a.md"))
         self.assertLess(time.monotonic() - t0, 0.1)
-        self.assertEqual((out or {}).get("action"), "block", "skipped is not the same as checked")
 
     # -- the settings -------------------------------------------------------------------------
 
     def test_a_nan_watchdog_is_the_default_not_a_crash_on_every_hook(self):
         path = self.tmp / "hermes-adapter.json"
         base = '{"url": "http://fake", "agents": {"test": {"agent": "hermes-test", "tokens": {"alpha": "ta"}}}'
-        for raw, want in (("NaN", 20.0), ("Infinity", 25.0), ("-Infinity", 0.0), ('"x"', 20.0),
-                          ("true", 20.0), ("false", 20.0), ("null", 20.0), ("1" + "0" * 400, 20.0)):
+        for raw in ("NaN", "Infinity", "-Infinity", '"x"', "true", "false", "null", "1" + "0" * 400):
             path.write_text(base + ', "hook_watchdog_s": ' + raw + "}")  # json.loads takes a bare NaN
-            self.assertEqual(legacy_config.load(path, "test").hook_watchdog_s, want, raw)
+            self.assertEqual(legacy_config.load(path, "test").hook_watchdog_s, 12.0, raw)
         st = standalone.Settings.read(lambda k, d=None: {"hook_watchdog_s": float("nan")}.get(k, d))
-        self.assertEqual(st.hook_watchdog_s, 20.0)
+        self.assertEqual(st.hook_watchdog_s, 12.0)
         # and a config built with one anyway (not through a loader) still runs its hooks
         r = self.make_router(hook_watchdog_s=float("nan"))
         cmd = f"cd {self.wt} && ls"
@@ -332,11 +280,15 @@ class ReviewFindingTests(WatchdogCase):
         r = self.make_router(hook_watchdog_s=0.2)
         cleaning, cleaned = threading.Event(), threading.Event()
 
-        def on_late():
+        def undo():
             cleaning.set()
             cleaned.wait(5)
 
-        r._guarded("pre_tool_call", "terminal c1", lambda: self.release.wait(5), on_late=on_late)
+        def work():
+            self.release.wait(5)
+            weft_adapter._HOOK_CALL.get().undo.append(undo)
+
+        r._guarded("pre_tool_call", "terminal c1", work)
         self.assertEqual((r._late, r._running), (1, 1))
         self.release.set()
         self.assertTrue(cleaning.wait(5))
@@ -512,7 +464,7 @@ class ReviewFindingTests(WatchdogCase):
         self.stall_method(a, "watch_begin")  # stuck after the snapshot was kept (under anon-...)
         cmd = f"cd {self.wt} && echo hi > src/late.md"
         self.assertIsNone(r.pre_tool_call(tool_name="terminal", args={"command": cmd}, tool_call_id=""))
-        self.assertEqual(len(a.pending), 1, "the snapshot was kept before the watchdog fired")
+        self.assertTrue(self.settle(lambda r: a.pending == {}), "dropped at the deadline already")
         self.release.set()
         self.assertTrue(self.settle())
         self.assertEqual(a.pending, {}, "dropped with the late hook, id or not")

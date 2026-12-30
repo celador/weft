@@ -18,28 +18,35 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import surface, worktrees
-from .adapter import _setting, configure, current_profile, get_adapter, shutdown
+from .adapter import _setting, configure, current_profile, get_adapter, hook_adapter, shutdown
 
+
+# The four hooks around a tool call and the end of a turn run on Hermes's own time (it gives a hook
+# 30 s and then refuses every tool of every session), so each returns by a hard deadline counted
+# from here (``entered``): see ``WeftRouter._guarded``.
 
 def _pre_tool_call(**kwargs: Any) -> Optional[dict]:
-    adapter = get_adapter()
-    return adapter.pre_tool_call(**kwargs) if adapter else None
+    entered = time.monotonic()
+    adapter = hook_adapter()
+    return adapter.pre_tool_call(entered=entered, **kwargs) if adapter else None
 
 
 def _post_tool_call(**kwargs: Any) -> None:
-    adapter = get_adapter()
+    entered = time.monotonic()
+    adapter = hook_adapter()
     if adapter:
-        adapter.post_tool_call(**kwargs)
+        adapter.post_tool_call(entered=entered, **kwargs)
 
 
 def _transform_tool_result(**kwargs: Any) -> Optional[str]:
-    adapter = get_adapter()
+    adapter = hook_adapter()  # (no git, no network: a queued note is added to the result)
     return adapter.transform_tool_result(**kwargs) if adapter else None
 
 
 def _pre_verify(**kwargs: Any) -> Optional[dict]:
-    adapter = get_adapter()
-    return adapter.pre_verify(**kwargs) if adapter else None
+    entered = time.monotonic()
+    adapter = hook_adapter()
+    return adapter.pre_verify(entered=entered, **kwargs) if adapter else None
 
 
 def _session_start(**kwargs: Any) -> None:
