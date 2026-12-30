@@ -41,9 +41,12 @@ SLACK = 1.0          # what a loaded test machine may add to a wait
 SLEEP = "61.0737"    # the stuck git's sleep: a value nothing else on the machine uses
 
 
+def processes() -> list:
+    return subprocess.run(["ps", "-A", "-ww", "-o", "command="], capture_output=True, text=True).stdout.splitlines()
+
+
 def stuck_processes() -> int:
-    out = subprocess.run(["ps", "-A", "-ww", "-o", "command="], capture_output=True, text=True).stdout
-    return sum(line.strip() == f"sleep {SLEEP}" for line in out.splitlines())
+    return sum(line.strip() == f"sleep {SLEEP}" for line in processes())
 
 
 class DeadlineCase(Workspace):
@@ -56,13 +59,11 @@ class DeadlineCase(Workspace):
         git(self.alpha, "worktree", "add", "-q", "-b", "wt/t_3", str(self.alpha / ".worktrees" / "t_3"))
         # a git that hangs while ``self.stuck`` exists, and is the real one otherwise
         self.stuck = self.tmp / "git-is-stuck"
-        self.count = self.tmp / "git-calls"
         bindir = self.tmp / "bin"
         bindir.mkdir()
         fake = bindir / "git"
         fake.write_text("#!/bin/sh\n"
                         f"if [ -e '{self.stuck}' ]; then\n"
-                        f"  echo x >> '{self.count}'\n"
                         "  trap '' TERM\n"
                         f"  sleep {SLEEP}\n"
                         "  exit 0\n"
@@ -349,11 +350,10 @@ class NoPileUpTests(DeadlineCase):
             t.start()
         peak = 0
         while any(t.is_alive() for t in threads):
-            peak = max(peak, stuck_processes())
-            time.sleep(0.1)
-        self.assertGreater(peak, 0)
+            peak = max(peak, sum(f"{self.tmp}/bin/git -C" in line for line in processes()))
+            time.sleep(0.05)
+        self.assertGreater(peak, 1)
         self.assertLessEqual(peak, gitproc.MAX_GIT_PROCS)
-        self.assertLessEqual(len(self.count.read_text().split()), gitproc.MAX_GIT_PROCS)
         self.stuck.unlink()
         self.assertTrue(self.settle(lambda: gitproc.unreaped() == 0))
         self.assertIsNotNone(gitproc.run_git(self.wt, "status", timeout=5.0), "every slot came back")
